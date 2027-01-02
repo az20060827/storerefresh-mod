@@ -1,102 +1,96 @@
-// storerefresh.dll - Insaniquarium / 怪怪水族箱  STORE REFRESH MOD
+// storerefresh.dll - Insaniquarium / 怪怪水族箱  STORE REFRESH MOD  v2.0
 // ============================================================================
-// A "refresh the Fish Emporium" button: pay 100 shells, the store re-rolls
-// every slot (sold-out flags included) on the spot.
+// A "refresh the Fish Emporium" button INSIDE the game's widget tree: the
+// button is a REAL engine ButtonWidget (same class as the 8 product slots),
+// added to the game's own WidgetManager -- so hover/press tracking, mouse
+// routing and drawing are all engine code, and the button renders inside the
+// game frame (OBS game capture sees it).
 //
-// HOW IT WORKS  (all addresses measured on the live exes, 2026-11-21)
+// v2.0 ARCHITECTURE (replaces every v1 draw-pipe experiment):
 //
-// WinFishApp fields (thiscall ecx = app):
-//   CN : mBoard 0x830  mStoreScreen 0x930  mCurrentProfile 0x9D8
-//   EN : mBoard 0x730  mStoreScreen 0x810  mCurrentProfile 0x8B8
-//   both: WidgetManager* at app+0x320;  UserProfile::mShells at +0x48
+//   * Button object: the store's own product-button class
+//       ctor          CN 0x495670   EN 0x5331A0   (this, id, listener, font;
+//                     callee cleans 0xC -- verified: no `add esp` at the call
+//                     site in the store ctor loops 0x487BC0 / 0x52B570)
+//       heap alloc    CN 0x62CAC8   EN 0x564345   (cdecl, one size arg)
+//       object size   CN 0x178      EN 0x160
+//       class vtable  CN 0x68FEF4   EN 0x5A719C
+//     We CALL the ctor (never hook it -- CN .text integrity check), passing
+//     OUR listener object.  We then swap the object's vtable pointer to a
+//     private COPY of the class vtable whose Draw slot (26) points at the
+//     BASE ButtonWidget::Draw (CN 0x586030 / EN 0x475330) -- the subclass
+//     Draw draws prices/SOLD overlays; the base Draw draws exactly one
+//     image (btn+0xC4), which is all we want.
 //
-// v1.2 NOTE: there are TWO store screens in the real game.  The class at
-// ctor CN 0x48C8C0 / EN 0x52DAD0 (vtable CN 0x68229C / EN 0x5A1FC4, object
-// 0x1A4/0x18C, stored at app+0x938/0x818 by SwitchToStoreScreen CN
-// 0x4B5910 / EN 0x54BF60) is NOT the virtual-tank Fish Emporium -- on the
-// live CN exe that slot stayed NULL while the mermaid store was on screen.
-// The VT store is a second, bigger class:
-//   ctor          CN 0x487880 (prologue 55 8B EC 6A FF)  EN 0x52B2D0
-//   vtable        CN 0x682004                            EN 0x5A1654
-//   mApp          CN +0xA4                               EN +0x8C
-//   object size   CN 0xCC8                               EN 0xBB0
-//   app slot      CN 0x930 (`mov [esi+0x930],eax` @0x4B56D7)
-//                 EN 0x810 (`mov [esi+0x810],eax` @0x54BD27)
-//   stored by     CN SwitchToStoreScreen 0x4B5650        EN 0x54BCA0
-//   (identified live: the only 640x480 screen alive with the mermaid store
-//    open lived in app+0x930; ctor writes layout consts 192/111 from the
-//    decompiled StoreScreen source)
+//   * ButtonListener (our DLL memory, 7 slots, no virtual dtor):
+//       slot0 ButtonPress(id) ret4      (stub)
+//       slot1 ButtonDepress(id) ret4    (stub)
+//       slot2 ButtonClick(id)  ret4     -> DoRefresh()  (game thread!)
+//       slot3 ButtonTick(id) ret4       (stub)
+//       slot4 MouseEnter(id) ret4       (stub)
+//       slot5 MouseLeave(id) ret4       (stub)
+//       slot6 MouseMoving(id,x,y) retC  (stub)
+//     Engine dispatch verified: MouseDown CN 0x587090 calls [[listener]+0];
+//     MouseUp 0x5870F0 (after base 0x5C2A70, mouse-inside check on
+//     byte[btn+0x69] and byte[[btn+0x20]+0x9C]) does
+//     `push [btn+0xA0](id); mov ecx,[btn+0x11C](listener); call [[listener]+8]`.
+//     The ctor stores the listener at btn+0x11C (base ButtonWidget ctor
+//     CN 0x585C20: vtable 0x69AC2C, id at +0xA0, String at +0xA4).
 //
-// The refresh itself is ONE game function -- VT StoreScreen::
-// InitializeStoreButtons(int theSeed), thiscall (seed on stack):
-//   CN 0x48FE40   (vtbl[20] AddedToManager -> `push 0; call` @0x48FF35)
-//   EN 0x52FEA0   (same structure)
-// Its address is DISCOVERED AT RUNTIME from the live object's own vtable,
-// no hard-coded VA: WM(app+0x320) -> vtable+0xC AddWidget -> its virtual
-// call slots -> AddedToManager of the live store class -> push0+call
-// target -> validated by ShapeOk (reads mCurrentProfile).  Verified body:
-// RNG reseed (profile+0x98 + mDaysSinceLastRun + seed), UpdateStoreData
-// (clears mStoreScreenBought[8] on seed change), then refills all 8 slots
-// from profile flags.  It never touches AddWidget, so re-invoking it on a
-// live store cannot duplicate widgets.
+//   * WidgetManager wiring: store's WM pointer lives at store+0x20.
+//       AddWidget    = WM vtable slot 3 (+0xC)
+//       RemoveWidget = WM vtable slot 4 (+0x10)
+//     (verified: StoreScreen::AddedToManager CN 0x48FF20 uses slot3 for all
+//     11 widgets; RemovedFromManager CN 0x464DF0 uses slot4.)
+//     The product buttons are positioned via vt slot39 (SetRect(Rect*),
+//     thiscall ret 4) -- we do the same with our own rect.
 //
-// STORE OPEN/CLOSE DETECTION (v1.1): the runtime [app+mStoreScreen] read
-// proved unreliable on the live CN build (stayed 0 while the store was on
-// screen), so the primary signal is now a pair of 5-byte trampoline
-// detours, same technique BetterVirtualTank already uses on this exe:
-//   StoreScreen::StoreScreen(app)     CN 0x48C8C0 / EN 0x52DAD0
-//       -> captures ecx (this) into g_storeLive
-//   WinFishApp::RemoveStoreScreen()   CN 0x4B4E70 / EN 0x54B4C0
-//       -> clears g_storeLive
-// Both prologues are exactly 5 bytes with no relative references
-// (55 8B EC 6A FF / 56 6A FF 8B F1) and are byte-verified before patching.
-// The offset read stays as a fallback and is logged on every visibility
-// change so a disagreement shows up in the log immediately.
+//   * Lifetime: StoreScreen::Update trampoline (UpdStub, every frame while
+//     the store exists, game thread) adds our button to the WM one frame
+//     after the store opens -- i.e. AFTER AddWidget(store) and its 11
+//     children, so the button is last in the widget list = drawn topmost.
+//     WinFishApp::RemoveStoreScreen trampoline (RmStub) removes it again.
+//     The button object is created once and reused across store opens.
 //
-// The refresh itself is ONE game function:
-//   StoreScreen::InitializeStoreButtons(int theSeed)  -- thiscall
-// It rebuilds every product slot and, because UserProfile::UpdateStoreData
-// clears the mStoreScreenBought[] flags whenever the seed differs, a NEW
-// seed re-rolls the whole store including "SOLD" slots.  No game patching.
+//   * Visuals: the image at btn+0xC4 is a game MemoryImage baked by us from
+//     the DialogButton2.gif plates in storebtn_dib.h (normal / hover-gold /
+//     press-dark) + golden shell + "刷新 100" label.  Every frame we swap
+//     btn+0xC4 among the four images following the engine's own state bytes
+//     (+0x66 mouse-over, +0x69 pressed) and our deny/ok flashes.  Image
+//     creation uses the verified MemoryImage pipeline (ctor CN 0x1584E0 /
+//     EN 0x5DA10, vtable check CN 0x299E3C / EN 0x1B13B4, Create/GetBits/
+//     SetMode/BitsChanged via slots 30/31/32/25).
 //
-// Its address is DISCOVERED AT RUNTIME, no hard-coded VA:
-//   app+0x320 -> WidgetManager;  its vtable+0xC = WidgetManager::AddWidget
-//   (both builds: `mov eax,[ecx]; mov eax,[eax+0xC]; push widget; call eax`
-//    inside SwitchToStoreScreen).  AddWidget virtually calls
-//   widget->AddedToManager(this); scanning AddWidget's bytes for
-//   `call dword ptr [reg+disp]` yields the vtable slot of AddedToManager,
-//   and StoreScreen::AddedToManager contains `push 0` + `call
-//   InitializeStoreButtons`.  So: slot -> vtable -> candidate fn -> the call.
+// The refresh core is UNCHANGED from v1: StoreScreen::InitializeStoreButtons
+//   CN 0x48FE40 / EN 0x52FEA0 (address validated statically + discovered at
+//   runtime as a fallback), paid through the game's own UserProfile::AddShells,
+//   seed persistence so refreshed fish survive store re-entry, F5 hotkey,
+//   shells label patch.  Store open/close detection: ctor + RemoveStoreScreen
+//   5-byte detours (CN 0x487880/0x4B4E70, EN 0x52B2D0/0x54B4C0) + Update
+//   heartbeat, same as v1.
 //
-// THREADING: game functions are only ever touched on the game's main
-// thread.  The button thread PostMessage()s the game window; a
-// WH_GETMESSAGE hook installed on the game thread performs the refresh
-// inside the game's own message pump.  No window subclassing at all --
-// this mod coexists with BetterVirtualTank (which subclasses the game
-// window) without the USER32 crash two subclassors once produced.
+// THREADING: everything above runs on the game thread (Update frame /
+// ButtonClick dispatch).  The F5 hotkey thread only sets a flag; the flag is
+// consumed inside StoreScreen::Update (with the message-pump hooks as a
+// faster backup executor, kept from v1).
 // ============================================================================
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
 #include <stdlib.h>
-#include "storebtn_dib.h" // game-style purple pill plate (normal/hover/pressed)
-#include "shell_dib.h"   // the game's own images/storeshell.gif (golden shell)
-// button plates cut from the game's DialogButton2.gif (purple pill):
-// g_btnNormal / g_btnHover (gold recolour) / g_btnPress (darkened)
+#include <intrin.h>
+#include "storebtn_dib.h" // DialogButton2.gif plates: normal / hover(gold) / press(dark)
+#include "shell_dib.h"    // the game's own images/storeshell.gif (golden shell)
 
-// TransparentBlt lives in msimg32; resolve dynamically, no import lib needed
+// TransparentBlt lives in msimg32; used ONLY for baking our button images
+// (stretching the 89x33 plate into the button canvas), never for drawing.
 typedef BOOL(WINAPI *TB_t)(HDC, int, int, int, int, HDC, int, int, int, int, UINT);
-typedef BOOL(WINAPI *GF_t)(HDC, void*, ULONG, void*, ULONG, ULONG);
 static TB_t pTB = 0;
-static GF_t pGF = 0;
 static void InitTB(void) {
     HMODULE m = GetModuleHandleA("msimg32.dll");
     if (!m) m = LoadLibraryA("msimg32.dll");
-    if (m) {
-        pTB = (TB_t)GetProcAddress(m, "TransparentBlt");
-        pGF = (GF_t)GetProcAddress(m, "GradientFill");
-    }
+    if (m) pTB = (TB_t)GetProcAddress(m, "TransparentBlt");
 }
 
 // ---------------- log ----------------
@@ -147,14 +141,34 @@ static BOOL MemReadable(const void* p, SIZE_T len) {
     DWORD regEnd = (DWORD)mi.BaseAddress + (DWORD)mi.RegionSize;
     return end <= regEnd;
 }
+static DWORD Rd32(DWORD a) {
+    DWORD v = 0;
+    if (a >= g_imgBase && a < g_imgBase + g_imgSize) return *(DWORD*)(uintptr_t)a;
+    if (SRead32(a, &v)) return v;
+    return 0;
+}
+static BOOL SrReadable(const void* p, size_t n) {
+    uintptr_t a = (uintptr_t)p, end = a + n;
+    if (!a || end < a) return FALSE;
+    while (a < end) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((const void*)a, &mbi, sizeof(mbi))) return FALSE;
+        if (mbi.State != MEM_COMMIT) return FALSE;
+        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return FALSE;
+        a = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    }
+    return TRUE;
+}
 
 // ---------------- version / offsets ----------------
 static int   g_en = -1;              // -1 unknown, 0 CN, 1 EN
 static DWORD g_offStore = 0;         // WinFishApp::mStoreScreen
 static DWORD g_offProf  = 0;         // WinFishApp::mCurrentProfile
 static DWORD g_ssMApp   = 0;         // StoreScreen::mApp offset
+static DWORD g_ssWmOff  = 0x20;      // StoreScreen::mWidgetManager offset (CN 0x20, EN 0x10)
 static DWORD g_ssSize   = 0;         // StoreScreen object size (for scans)
 static DWORD g_offBoard = 0;         // WinFishApp::mBoard
+static DWORD g_offPause = 0;         // board + x = paused byte (shop gate)
 static DWORD g_offTitle = 0;         // WinFishApp::mTitleScreen
 static DWORD g_ctorVa  = 0;          // StoreScreen::StoreScreen
 static DWORD g_rmVa    = 0;          // WinFishApp::RemoveStoreScreen
@@ -163,23 +177,46 @@ static BYTE  g_updExp[5] = {0};      // its first five bytes (prologue check)
 static int   g_updCopy = 0;          // trampoline copy length (instr boundary)
 static DWORD g_updTramp = 0;
 static DWORD g_updThis = 0;          // ecx captured by UpdStub
-static void  StoreUpdTick(void);     // fwd: defined after DoRefresh
+static void  StoreUpdTick(void);     // fwd
+static void  SrBtnRemove(void);      // fwd: called from RmStub
+static void  SrBtnTick(DWORD store); // fwd: called from StoreUpdTick
 static DWORD g_vtVtRva = 0;          // VT StoreScreen vtable RVA (image-relative)
 static DWORD g_isbVa   = 0;          // VT StoreScreen::InitializeStoreButtons
 static DWORD g_addShVa = 0;          // UserProfile::AddShells (thiscall)
+// ---- engine ButtonWidget addresses (thiscall/cdecl, only CALLED, never hooked)
+static DWORD g_pbCtorVa  = 0;        // product-button ctor (this,id,listener,font)
+static DWORD g_pbAllocVa = 0;        // game heap wrapper (cdecl, size)
+static DWORD g_pbVtRva   = 0;        // product-button class vtable RVA
+static DWORD g_pbBaseDrawRva = 0;    // BASE ButtonWidget::Draw (pure image draw)
+static DWORD g_pbFontSlotRva = 0;    // .data slot holding the store SysFont*
+static int   g_pbObjSize = 0;        // product-button object size
+static DWORD g_gfxImgDrawVa = 0;     // Graphics::DrawImage(Image*,x,y)  CN 0x54A4C0
+static DWORD g_gfxSetColorVa = 0;    // Graphics::SetColor(Color*)       CN 0x549DA0
+static DWORD g_gfxColorSetVa = 0;    // Graphics::SetColorEnabled(byte)  CN 0x549E30
 static const int REFRESH_COST = 100;
 
 // CN defaults first: the static-slot probe validates with them.
 static void SetCN(void) {
     g_en = 0;
     g_offStore = 0x930; g_offProf = 0x9D8;
-    g_ssMApp = 0xA4;    g_ssSize = 0xCC8;
+    g_ssMApp = 0xA4;    g_ssSize = 0xCC8;  g_ssWmOff = 0x20;
     g_offBoard = 0x830; g_offTitle = 0x834;
+    g_offPause = 0xAC;
     g_ctorVa = 0x487880; g_rmVa = 0x4B4E70;
     g_vtVtRva = 0x282004;               // vtable CN 0x682004 - 0x400000
     g_isbVa = 0x48FE40;                 // vtbl[20] AddedToManager -> push0+call
     g_addShVa = 0x431F70;               // add [ecx+0x48], clamp 0..9999999
     g_updVa = 0x464F50;                 // vtbl[22] StoreScreen::Update (per frame)
+    // product-button class (store ctor loop 0x487BC0, verified)
+    g_pbCtorVa  = 0x495670;             // (this, id, listener, font) ret 0xC
+    g_pbAllocVa = 0x62CAC8;             // cdecl(size)
+    g_pbVtRva   = 0x28FEF4;             // vtable 0x68FEF4
+    g_pbBaseDrawRva = 0x186030;         // base Draw 0x586030 (called @0x493FE2)
+    g_pbFontSlotRva = 0x2E2CB8;         // SysFont* global 0x6E2CB8 (4 of 8 buttons)
+    g_pbObjSize = 0x178;
+    g_gfxImgDrawVa = 0x54A4C0;          // Graphics::DrawImage(Image*,x,y)
+    g_gfxSetColorVa = 0x549DA0;         // Graphics::SetColor(Color*)
+    g_gfxColorSetVa = 0x549E30;         // Graphics::SetColorEnabled(byte)
     // 56 | 8B F1 | FF 8E E4 02 00 00   push esi; mov esi,ecx; dec [esi+0x2E4]
     memcpy(g_updExp, "\x56\x8B\xF1\xFF\x8E", 5); g_updCopy = 9;
     LOG("version: Chinese build (static app slot)\n");
@@ -187,28 +224,32 @@ static void SetCN(void) {
 static void SetEN(void) {
     g_en = 1;
     g_offStore = 0x810; g_offProf = 0x8B8;
-    g_ssMApp = 0x8C;    g_ssSize = 0xBB0;
+    g_ssMApp = 0x8C;    g_ssSize = 0xBB0;  g_ssWmOff = 0x10;
     g_offBoard = 0x730; g_offTitle = 0x734;
+    g_offPause = 0x94;
     g_ctorVa = 0x52B2D0; g_rmVa = 0x54B4C0;
     g_vtVtRva = 0x1A1654;               // vtable EN 0x5A1654 - 0x400000
     g_isbVa = 0x52FEA0;                 // same structure, verified offline
     g_addShVa = 0x501200;
     g_updVa = 0x51A1B0;                 // vtbl[22] StoreScreen::Update (per frame)
+    // product-button class (store ctor loop 0x52B570, verified)
+    g_pbCtorVa  = 0x5331A0;             // (this, id, listener, font) ret 0xC
+    g_pbAllocVa = 0x564345;             // cdecl(size)
+    g_pbVtRva   = 0x1A719C;             // vtable 0x5A719C (set by ctor, verified)
+    g_pbBaseDrawRva = 0x75330;          // base Draw 0x475330 (called @0x531AC6)
+    g_pbFontSlotRva = 0x1E8C78;         // SysFont* global 0x5E8C78
+    g_pbObjSize = 0x160;
     // 56 | 8B F1 | 83 86 CC 01 00 00 FF   push esi; mov esi,ecx; add [esi+0x1CC],-1
     memcpy(g_updExp, "\x56\x8B\xF1\x83\x86", 5); g_updCopy = 10;
     LOG("version: English build (.data scan)\n");
 }
 
 // ---------------- app pointer acquisition ----------------
-// IMPORTANT (v1.15): the EN build has NO global app slot.  The decompiled
-// source (Window.cpp) shows `Sexy::WinFishApp app;` as a STACK LOCAL of
-// main() -- every .data scan only ever finds table garbage (the root cause
-// of the EN refresh failure and the loader's mb=ffffffff logs).  Instead the
-// app is taken from the game's own hand-off: the VT Store ctor stores
-// WinFishApp* at this+0x8C (verified: `mov [esi+0x8C],eax` @0x52B333, EN) and
-// our ctor/Update trampolines hand us the live store object.  CN keeps its
-// fixed .data slot probe, which does work there.
-static DWORD g_appSlot = 0;          // CN only: address of the gSexyAppBase slot
+// The EN build's app is a stack local of main(); the fixed global slot
+// 0x5E8F28 is filled by main() itself (verified).  CN keeps its fixed .data
+// slot probe.  Store-object capture (ctor/Update trampolines) stays as the
+// EN fallback.
+static DWORD g_appSlot = 0;          // address of the app global slot
 static DWORD g_app = 0;
 
 static BOOL AppLooksValidCN(DWORD p) {          // title-menu state check
@@ -219,7 +260,6 @@ static BOOL AppLooksValidCN(DWORD p) {          // title-menu state check
     if (!SRead32(p + g_offTitle, &ts) || !HeapPtr(ts)) return FALSE;
     return TRUE;
 }
-// EN: app must have an in-image vtable and a live WidgetManager at +0x320
 static BOOL AppLooksValidEN(DWORD p) {
     if (!HeapPtr(p)) return FALSE;
     DWORD vt, wm, wmv;
@@ -247,25 +287,17 @@ static BOOL FindAppCN(void) {
     return FALSE;
 }
 
-static BOOL StoreValid(DWORD p);        // fwd: defined with the store hooks
-static volatile DWORD g_storeLive = 0;  // live StoreScreen*, 0 = closed
-                                        // (captured by the ctor/Update stubs)
+static BOOL StoreValid(DWORD p);        // fwd: defined below
 
-// fish refresh persistence (2026-11-21): the store does NOT store its rolled
-// fish -- UserProfile::UpdateStoreData only keeps the seed time (m0xa0) and
-// the bought flags; StoreScreen re-creates everything deterministically from
-// SRand(m0x98 + gUnkInt01 + mDaysSinceLastRun + theSeed) every time
-// InitializeStoreButtons runs.  Re-entering the store therefore re-rolls the
-// ORIGINAL set from InitializeStoreButtons(0).  Fix: remember the last
-// refresh seed and re-run ISB(savedSeed) once on the first Update frame of
-// every store open, so the refreshed fish survive re-entry.
+static volatile DWORD g_storeLive = 0;  // live StoreScreen*, 0 = closed
+
+// fish refresh persistence: the store does NOT store its rolled fish -- it
+// re-creates everything deterministically from SRand(...) every time
+// InitializeStoreButtons runs.  Remember the last refresh seed and re-run
+// ISB(savedSeed) once on the first Update frame of every store open.
 static volatile DWORD g_savedSeed  = 0;   // last refresh seed (0 = never)
 static volatile LONG  g_needReseed = 0;   // ctor of a store + savedSeed != 0
 
-// EN: the build DOES have a fixed global slot.  Verified live + statically
-// (2026-11-21): main() does `mov [0x5E8F28],eax` right after constructing
-// WinFishApp (push 0x8C0; call new; call ctor; Init; Start).  Try the fixed
-// slot first; the store-object capture below stays as a fallback.
 static void FindAppEN(void) {
     DWORD slot = g_imgBase + (0x5E8F28 - 0x400000);
     while (1) {
@@ -280,7 +312,6 @@ static void FindAppEN(void) {
                 return;
             }
         }
-        // fallback: capture from a live store object (ctor/Update trampolines)
         DWORD live = g_storeLive;
         if (live && StoreValid(live)) {
             DWORD a = 0;
@@ -295,8 +326,6 @@ static void FindAppEN(void) {
     }
 }
 
-// version detection without any app state: match the Update prologue at the
-// static VA of whichever build we are running on
 static void DetectVersion(void) {
     static const BYTE EN_P[] = { 0x56, 0x8B, 0xF1, 0x83, 0x86 };
     static const BYTE CN_P[] = { 0x56, 0x8B, 0xF1, 0xFF, 0x8E };
@@ -311,26 +340,15 @@ static void DetectVersion(void) {
     SetEN();
 }
 
-// ---------------- store screen access ----------------
-// PRIMARY SIGNAL: 5-byte trampoline detours on StoreScreen::StoreScreen
-// (captures ecx = the new object) and WinFishApp::RemoveStoreScreen
-// (clears it).  Both prologues are 5 complete bytes with no relative
-// references and are byte-verified before anything is overwritten.
-// (g_storeLive is defined with the app-acquisition section above)
+// ---------------- store open/close detection ----------------
+// 5-byte trampoline detours on StoreScreen::StoreScreen (captures ecx = the
+// new object) and WinFishApp::RemoveStoreScreen (clears it).  Both prologues
+// are 5 complete bytes with no relative references and are byte-verified.
 static DWORD g_ctorTramp = 0, g_rmTramp = 0;
-
-// these must be visible to the game-thread stubs below
-static HWND g_ov = 0;                    // overlay window (created by OverlayThread)
 static volatile LONG g_storeOpen = 0;    // 1 while the store screen exists
-#define WM_SR_VIS (WM_APP + 7)           // overlay show/hide posted from game thread
 
-// Called from the ctor/rm stubs running on the GAME thread.  The game switches
-// screens within one frame, so an event-driven show/hide is instant -- the same
-// behaviour as the game's own buttons, which are painted by the render loop.
-// The heartbeat watcher below stays only as a safety net.
 static void NotifyStoreVisible(BOOL vis) {
     InterlockedExchange(&g_storeOpen, vis ? 1 : 0);
-    if (g_ov) PostMessageA(g_ov, WM_SR_VIS, (WPARAM)vis, 0);
 }
 
 __declspec(naked) static void CtorStub(void) {
@@ -357,6 +375,7 @@ __declspec(naked) static void RmStub(void) {
         mov  g_storeLive, eax
         pop  eax
         pushad
+        call SrBtnRemove                // game thread, WM still alive here
         push 0
         call NotifyStoreVisible
         add  esp, 4
@@ -365,10 +384,8 @@ __declspec(naked) static void RmStub(void) {
     }
 }
 
-// executor #4 -- the guaranteed one: StoreScreen::Update runs EVERY FRAME on
-// the game thread, it is the game's own code, and no message-hook hijack can
-// touch it.  ecx is the live store screen, so this also restores detection
-// when the game boots straight into the store (ctor missed).
+// StoreScreen::Update runs EVERY FRAME on the game thread -- our per-frame
+// executor (reseed, pending refresh, button create/add/state).
 __declspec(naked) static void UpdStub(void) {
     __asm {
         pushfd
@@ -381,7 +398,6 @@ __declspec(naked) static void UpdStub(void) {
     }
 }
 
-// allocate executable memory within rel32 range of the target
 static void* AllocNear(DWORD target) {
     DWORD a = (target - 0x1000000) & 0xFFFF0000;
     for (int i = 0; i < 4096; i++, a -= 0x10000) {
@@ -396,15 +412,10 @@ static void* AllocNear(DWORD target) {
 
 static BOOL InstallDetourN(DWORD target, const BYTE* expect, int nExpect,
                            int copyLen, void* stub, DWORD* trampOut);
-
 static BOOL InstallDetour(DWORD target, const BYTE* expect, void* stub,
                           DWORD* trampOut) {
     return InstallDetourN(target, expect, 5, 5, stub, trampOut);
 }
-
-// General form: the patched window is 5 bytes (E9 rel32), but the bytes
-// copied to the trampoline must end on an instruction boundary -- copyLen
-// may exceed 5 when the 5-byte window cuts an instruction in half.
 static BOOL InstallDetourN(DWORD target, const BYTE* expect, int nExpect,
                            int copyLen, void* stub, DWORD* trampOut) {
     BYTE* t = (BYTE*)target;
@@ -441,9 +452,7 @@ static void InstallStoreHooks(void) {
 }
 
 // a store candidate is REAL only if its vtable is exactly the VT StoreScreen
-// vtable.  This kills two observed failure modes: the EN app slot held
-// uninitialised garbage (0x45454545 -> false "shown" at boot) and a closed
-// store leaves a dangling g_storeLive (vtable check fails -> clear it).
+// vtable (kills stale pointers after close / garbage app slots).
 static BOOL StoreValid(DWORD p) {
     if (!p || !HeapPtr(p) || !MemReadable((void*)p, 4)) return FALSE;
     DWORD vt = 0;
@@ -464,11 +473,10 @@ static DWORD GetStoreScreen(void) {
     return 0;
 }
 
-// ---------------- InitializeStoreButtons discovery ----------------
+// ---------------- InitializeStoreButtons discovery (runtime fallback) ------
 static DWORD g_isb = 0;              // InitializeStoreButtons (thiscall)
 static volatile LONG g_isbTried = 0;
 
-// tiny scanner: find `FF 5x disp8` / `FF 9x disp32` virtual-call slots
 static int ScanVcallSlots(const BYTE* code, int len, int* slots, int max) {
     int n = 0;
     for (int i = 0; i + 3 <= len && n < max; i++) {
@@ -485,9 +493,6 @@ static int ScanVcallSlots(const BYTE* code, int len, int* slots, int max) {
     return n;
 }
 
-// does fn contain `push 0` (6A 00) followed shortly by an E8 call?
-// Returns every such call target -- the first match is not necessarily
-// InitializeStoreButtons, so ShapeOk gets to judge each one.
 static int FindPush0Calls(DWORD fn, int span, DWORD* out, int maxOut) {
     if (!fn || !MemReadable((void*)fn, (DWORD)span)) return 0;
     const BYTE* c = (const BYTE*)fn;
@@ -498,7 +503,7 @@ static int FindPush0Calls(DWORD fn, int span, DWORD* out, int maxOut) {
                 if (c[j] == 0xE8) {                    // call rel32
                     int rel = *(const int*)(c + j + 1);
                     out[n++] = fn + j + 5 + rel;
-                    i = j + 4;                         // continue after this call
+                    i = j + 4;
                     break;
                 }
             }
@@ -507,22 +512,15 @@ static int FindPush0Calls(DWORD fn, int span, DWORD* out, int maxOut) {
     return n;
 }
 
-// a plausible InitializeStoreButtons: several direct calls plus it must
-// read the profile through the app (`mov reg,[reg+g_offProf]` -- CN 0x9D8 /
-// EN 0x8B8), which only the store-init family of functions does.
 static BOOL ShapeOk(DWORD fn) {
     if (!fn || !MemReadable((void*)fn, 0x180)) return FALSE;
     const BYTE* c = (const BYTE*)fn;
     int calls = 0, loop8 = 0, profRef = 0;
     for (int i = 0; i + 8 <= 0x180; i++) {
         if (c[i] == 0xE8) calls++;
-        // 83 F8..FF 08        cmp reg, 8
         if (c[i] == 0x83 && (c[i+1] & 0xF8) == 0xF8 && c[i+2] == 0x08) loop8 = 1;
-        // 83 7D xx 08         cmp [ebp+x], 8
         if (c[i] == 0x83 && (c[i+1] & 0xF8) == 0x7D && c[i+3] == 0x08) loop8 = 1;
-        // 83 BD.. disp32 08   cmp [ebp+disp32], 8
         if (c[i] == 0x83 && (c[i+1] & 0xF8) == 0xBD && c[i+6] == 0x08) loop8 = 1;
-        // 8B /r with disp32   mov reg, [reg+disp32]
         if (c[i] == 0x8B && (c[i+1] & 0xC0) == 0x80) {
             DWORD disp = *(const DWORD*)(c + i + 2);
             if (disp == g_offProf) profRef = 1;
@@ -582,10 +580,8 @@ static DWORD DiscoverISB(DWORD ss) {
 
 // ---------------- shells label refresh ----------------
 // The store draws its shell count from a MyLabelWidget text; the game only
-// rewrites it on purchases.  After paying 100 shells the count would go
-// stale, so patch the text in place.  The CN repack stores SexyString as
-// MSVC std::string (char) or std::wstring (2-byte) -- both use the same
-// SSO layout: buffer, size at +0x10, capacity at +0x14 (cap < 16 => inline).
+// rewrites it on purchases.  SexyString = MSVC std::string/wstring SSO:
+// buffer, size at +0x10, capacity at +0x14 (cap < 16 => inline).
 static BOOL PatchSsoText(DWORD base, const char* oldS, const char* newS,
                          int wide) {
     int ol = (int)strlen(oldS), nl = (int)strlen(newS);
@@ -605,12 +601,11 @@ static BOOL PatchSsoText(DWORD base, const char* oldS, const char* newS,
         cur[ol] = 0;
         if (memcmp(cur, oldS, ol) != 0) return FALSE;
     }
-    // layout confirmed: rewrite inline buffer + size
     unsigned char tmp[32];
     memset(tmp, 0, sizeof(tmp));
     if (wide) {
         for (int i = 0; i < nl; i++) tmp[i * 2] = newS[i];
-        __try { memcpy((void*)base, tmp, 32); }   // 16 bytes = wstring SSO buf
+        __try { memcpy((void*)base, tmp, 32); }
         __except (EXCEPTION_EXECUTE_HANDLER) { return FALSE; }
     } else {
         memcpy(tmp, newS, nl);
@@ -632,12 +627,10 @@ static void UpdateShellsLabel(DWORD ss, int oldVal, int newVal) {
         DWORD p = 0;
         if (!SRead32(ss + off, &p) || !HeapPtr(p)) continue;
         if (!MemReadable((void*)p, 0x200)) continue;
-        // level 1: the pointed object may hold the SSO buffer itself ...
         for (DWORD q = 0; q + 0x18 <= 0x180; q += 4) {
             if (PatchSsoText(p + q, oldS, newS, 0)) return;
             if (PatchSsoText(p + q, oldS, newS, 1)) return;
         }
-        // level 2: ... or be a widget whose member points at the string
         for (DWORD q = 0; q + 4 <= 0x200; q += 4) {
             DWORD p2 = 0;
             if (!SRead32(p + q, &p2) || !HeapPtr(p2)) continue;
@@ -652,10 +645,10 @@ static void UpdateShellsLabel(DWORD ss, int oldVal, int newVal) {
 }
 
 // ---------------- the refresh itself (game thread) ----------------
-static volatile LONG g_denyAt = 0;           // GetTickCount of last "not enough shells"
-static volatile LONG g_okAt = 0;             // last successful refresh (green flash)
+static volatile LONG g_denyAt = 0;           // last "not enough shells" tick
+static volatile LONG g_okAt = 0;             // last successful refresh tick
 
-static DWORD EnsureISB(void);            // fwd: defined with the Update hook
+static DWORD EnsureISB(void);            // fwd
 
 static void DoRefresh(void) {
     DWORD ss = GetStoreScreen();
@@ -674,10 +667,7 @@ static void DoRefresh(void) {
         return;
     }
 
-    // static address first: verified offline on both unpacked exes
-    // (vtable[20] AddedToManager -> push 0 + call this target)
     if (!EnsureISB()) {
-        // runtime discovery stays as a fallback for unexpected builds
         if (!g_isb && InterlockedExchange(&g_isbTried, 1) == 0)
             g_isb = DiscoverISB(ss);
         if (!g_isb) {
@@ -688,9 +678,6 @@ static void DoRefresh(void) {
     }
 
     int oldShells = shells;
-    // A seed the game has never used.  UpdateStoreData clears every
-    // mStoreScreenBought flag whenever the seed differs, so SOLD slots
-    // return and all products re-roll.
     int seed = (int)(GetTickCount() & 0x3FFFFFFF);
     typedef void (__thiscall *ISB_t)(void*, int);
     __try {
@@ -698,16 +685,13 @@ static void DoRefresh(void) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         LOG("refresh: InitializeStoreButtons CRASHED (seh %08X)\n",
             GetExceptionCode());
-        g_isb = 0;                       // do not retry a bad pointer
+        g_isb = 0;
         return;
     }
-    // remember the seed: every future store open re-rolls it on the first
-    // Update frame (see StoreUpdTick) -- this is what makes the refreshed
-    // fish survive closing and re-entering the store
     InterlockedExchange(&g_savedSeed, (DWORD)seed);
 
-    // pay through the game's own AddShells (clamps 0..9999999, same path
-    // every purchase uses); direct write only if AddShells is unavailable
+    // pay through the game's own AddShells (clamps 0..9999999); direct write
+    // only if AddShells is unavailable
     int newShells = oldShells - REFRESH_COST;
     typedef void (__thiscall *AS_t)(void*, int);
     BOOL paid = FALSE;
@@ -729,37 +713,728 @@ static void DoRefresh(void) {
     LOG("refresh: OK seed=%d shells %d -> %d\n", seed, oldShells, newShells);
 }
 
-// ---------------- game-thread message hook ----------------
-#define WM_REFRESH (WM_APP + 0x73)
+// ---------------- game-image pipeline (button artwork) ---------------------
+// MemoryImage creation via the game's own class (same pipeline GiftBox/BVT
+// use): ctor(this, app) -> vtable check -> Create(w,h) -> GetBits() ->
+// SetMode(1,1) -> memcpy -> BitsChanged().
+#define SR_IMG_SIZE       0x70
+#define SR_IMG_W_OFF      0x24
+#define SR_IMG_H_OFF      0x28
+#define SR_IMG_BITS_OFF   0x38
+#define SR_SLOT_BITS      25
+#define SR_SLOT_CREATE    30
+#define SR_SLOT_GETBITS   31
+#define SR_SLOT_SETMODE   32
+
+typedef void (__thiscall *SrCtorFn)(void*, void*);
+typedef void (__thiscall *SrCreateFn)(void*, int, int);
+typedef void* (__thiscall *SrGetBitsFn)(void*);
+typedef void (__thiscall *SrSetModeFn)(void*, int, int);
+typedef void (__thiscall *SrVoidFn)(void*);
+struct SrRect  { int x, y, w, h; };
+
+static void* SrMakeImage(int w, int h, const unsigned char* bgra) {
+    DWORD base = g_imgBase;
+    DWORD ctor = base + (g_en ? 0x5DA10u : 0x1584E0u);
+    DWORD expected = base + (g_en ? 0x1B13B4u : 0x299E3Cu);
+    DWORD obj = (DWORD)(uintptr_t)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, SR_IMG_SIZE);
+    if (!obj) return NULL;
+    __try {
+        ((SrCtorFn)(uintptr_t)ctor)((void*)(uintptr_t)obj, (void*)(uintptr_t)g_app);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        LOG("image: ctor crashed (seh %08X)\n", GetExceptionCode());
+        return NULL;
+    }
+    if (Rd32(obj) != expected) {
+        LOG("image: ctor check FAILED vptr=%08X want %08X\n", Rd32(obj), expected);
+        return NULL;
+    }
+    ((SrCreateFn)(uintptr_t)Rd32(expected + SR_SLOT_CREATE * 4))((void*)(uintptr_t)obj, w, h);
+    ((SrGetBitsFn)(uintptr_t)Rd32(expected + SR_SLOT_GETBITS * 4))((void*)(uintptr_t)obj);
+    ((SrSetModeFn)(uintptr_t)Rd32(expected + SR_SLOT_SETMODE * 4))((void*)(uintptr_t)obj, 1, 1);
+    DWORD iw = Rd32(obj + SR_IMG_W_OFF), ih = Rd32(obj + SR_IMG_H_OFF);
+    DWORD bits = Rd32(obj + SR_IMG_BITS_OFF);
+    if (iw != (DWORD)w || ih != (DWORD)h || !bits ||
+        !SrReadable((void*)(uintptr_t)bits, (size_t)w * h * 4)) {
+        LOG("image: bad %ux%u bits=%08X\n", iw, ih, bits);
+        return NULL;
+    }
+    memcpy((void*)(uintptr_t)bits, bgra, (size_t)w * h * 4);
+    ((SrVoidFn)(uintptr_t)Rd32(expected + SR_SLOT_BITS * 4))((void*)(uintptr_t)obj);
+    *(unsigned char*)(uintptr_t)(obj + 0x53) = 1;   // MemoryImage::SetX(1) - required by Image::Draw path (0x52713C)
+    LOG("image: made %dx%d bits=%08X flag53=%u\n", w, h, bits, *(unsigned char*)(uintptr_t)(obj + 0x53));
+    return (void*)(uintptr_t)obj;
+}
+
+// ---- canvas baking (GDI, keyed to RGB(1,0,0) -> transparent) --------------
+#define BTN_X 474               // vanilla price-pill spot (user-requested)
+#define BTN_Y 277
+#define BTN_W 120
+#define BTN_H 40
+
+#define SR_CV_NORMAL  0
+#define SR_CV_HOVER   1
+#define SR_CV_PRESS   2
+#define SR_CV_DENY    3
+#define SR_CV_COUNT   4
+
+static unsigned char* g_cvs[SR_CV_COUNT];   // BTN_W x BTN_H BGRA top-down
+static void* g_srImg[SR_CV_COUNT];
+static int   g_btnVariant = -1;   // 0 normal 1 hover 2 press 3 deny (chosen by SrBtnTick)
+static BOOL  g_srCvsBaked;
+static HBITMAP g_bagBmp = 0;
+static int     g_bagW = 0, g_bagH = 0;
+static HFONT   g_bakeFont = 0;
+
+static HBITMAP LoadDibBitmap(const unsigned char* dib, int* wOut, int* hOut) {
+    const BITMAPINFOHEADER* bih = (const BITMAPINFOHEADER*)dib;
+    HDC sdc = GetDC(NULL);
+    void* pbits = NULL;
+    HBITMAP hb = CreateDIBSection(sdc, (const BITMAPINFO*)bih,
+                                  DIB_RGB_COLORS, &pbits, NULL, 0);
+    ReleaseDC(NULL, sdc);
+    if (hb && pbits) {
+        memcpy(pbits, dib + sizeof(BITMAPINFOHEADER), bih->biSizeImage);
+        if (wOut) *wOut = bih->biWidth;
+        if (hOut) *hOut = bih->biHeight;
+    }
+    return hb;
+}
+
+static void LoadShellIcon(void) {
+    if (g_bagBmp) return;
+    g_bagBmp = LoadDibBitmap(g_shellDib, &g_bagW, &g_bagH);
+    if (!g_bagBmp) { LOG("icon: CreateDIBSection failed\n"); return; }
+    LOG("icon: golden shell loaded from embedded game art %dx%d\n", g_bagW, g_bagH);
+}
+
+static HBITMAP g_btnHb[SR_CV_COUNT];   // per-variant DIB for per-frame GDI blit
+static HDC     g_btnMdc = 0;
+static HWND    g_btnHwnd = 0;   // game window (set by worker; read on game thread)
+
+static void OutlineTextOn(HDC dc, const char* s, int x, int y, COLORREF col) {
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(0, 0, 0));
+    TextOutA(dc, x - 1, y, s, (int)strlen(s));
+    TextOutA(dc, x + 1, y, s, (int)strlen(s));
+    TextOutA(dc, x, y - 1, s, (int)strlen(s));
+    TextOutA(dc, x, y + 1, s, (int)strlen(s));
+    SetTextColor(dc, col);
+    TextOutA(dc, x, y, s, (int)strlen(s));
+}
+
+static void PasteDib(HDC dst, int dx, int dy, int dw, int dh,
+                     const unsigned char* dib, int sx, int sy, int sw, int sh) {
+    const BITMAPINFOHEADER* bh = (const BITMAPINFOHEADER*)dib;
+    HDC sdc = GetDC(NULL);
+    void* pbits = NULL;
+    HBITMAP hb = CreateDIBSection(sdc, (const BITMAPINFO*)bh,
+                                  DIB_RGB_COLORS, &pbits, NULL, 0);
+    if (hb && pbits) {
+        memcpy(pbits, dib + sizeof(BITMAPINFOHEADER), bh->biSizeImage);
+        HDC mdc = CreateCompatibleDC(sdc);
+        HGDIOBJ o = SelectObject(mdc, hb);
+        if (pTB) {
+            pTB(dst, dx, dy, dw, dh, mdc, sx, sy, sw, sh, RGB(1, 0, 0));
+        } else {
+            SetStretchBltMode(dst, COLORONCOLOR);
+            StretchBlt(dst, dx, dy, dw, dh, mdc, sx, sy, sw, sh, SRCCOPY);
+        }
+        SelectObject(mdc, o);
+        DeleteDC(mdc);
+    }
+    if (hb) DeleteObject(hb);
+    ReleaseDC(NULL, sdc);
+}
+
+// key colour RGB(1,0,0) (and its antialias fringe) -> alpha 0
+static void BakeKeyScan(unsigned char* cvs) {
+    for (int i = 0; i < BTN_W * BTN_H; i++) {
+        unsigned char* o = cvs + (size_t)i * 4;   // B,G,R,A
+        int r = o[2], g = o[1], b = o[0];
+        BOOL key = (r == 1 && g == 0 && b == 0) || (r == 1 && g == 2 && b == 3);
+        if (key) { o[0] = o[1] = o[2] = o[3] = 0; continue; }
+        o[3] = 255;
+    }
+}
+
+static void BakeDenyRing(HDC dc) {
+    HPEN pen = CreatePen(PS_SOLID, 2, RGB(255, 70, 40));
+    HGDIOBJ o1 = SelectObject(dc, pen);
+    HGDIOBJ o2 = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, 1, 1, BTN_W - 1, BTN_H - 1, 20, 20);
+    SelectObject(dc, o2); SelectObject(dc, o1);
+    DeleteObject(pen);
+}
+
+// Compose one 116x24 canvas.  "刷新 100" is written as GBK bytes (TextOutA
+// with GB2312_CHARSET); the EN label is plain ASCII.  The DialogButton2
+// plates carry the state look themselves: normal / hover(gold) / press(dark).
+static BOOL BakeButtonCanvas(int variant) {
+    BITMAPINFOHEADER bh; memset(&bh, 0, sizeof(bh));
+    bh.biSize = sizeof(bh); bh.biWidth = BTN_W; bh.biHeight = -BTN_H;
+    bh.biPlanes = 1; bh.biBitCount = 32; bh.biCompression = BI_RGB;
+    bh.biSizeImage = BTN_W * BTN_H * 4;
+    HDC sdc = GetDC(NULL);
+    unsigned char* px = NULL;
+    HBITMAP hb = CreateDIBSection(sdc, (const BITMAPINFO*)&bh,
+                                  DIB_RGB_COLORS, (void**)&px, NULL, 0);
+    BOOL ok = FALSE;
+    if (hb && px) {
+        HDC mdc = CreateCompatibleDC(sdc);
+        HGDIOBJ o = SelectObject(mdc, hb);
+        RECT rc = { 0, 0, BTN_W, BTN_H };
+        HBRUSH key = CreateSolidBrush(RGB(1, 0, 0));
+        FillRect(mdc, &rc, key);
+        DeleteObject(key);
+        int sink = (variant == SR_CV_PRESS) ? 1 : 0;
+        const unsigned char* plate = (variant == SR_CV_HOVER) ? g_btnHover
+                                   : (variant == SR_CV_PRESS) ? g_btnPress
+                                   : g_btnNormal;
+        PasteDib(mdc, 0, sink, BTN_W, BTN_H - sink, plate, 0, 0, 89, 33);
+        // golden shell icon (background keyed RGB(1,0,0))
+        int tx = 8;
+        if (g_bagBmp) {
+            HDC shdc = CreateCompatibleDC(sdc);
+            HGDIOBJ ob = SelectObject(shdc, g_bagBmp);
+            int ih = BTN_H - 8 - sink, iw = g_bagW * ih / (g_bagH ? g_bagH : 1);
+            if (iw > 22) { iw = 22; ih = g_bagH * iw / g_bagW; }
+            int by = (BTN_H - ih - sink) / 2 + sink;
+            if (pTB) pTB(mdc, 6, by, iw, ih, shdc, 0, 0, g_bagW, g_bagH, RGB(1, 0, 0));
+            SelectObject(shdc, ob);
+            DeleteDC(shdc);
+            tx = 6 + iw + 4;
+        }
+        // label: CN build gets GBK bytes ("刷新 100"), EN plain ASCII
+        const char* label = g_en ? "Refresh 100" : "\xCB\xA2\xD0\xC2 100";
+        if (!g_bakeFont) g_bakeFont = CreateFontA(-14, 0, 0, 0, FW_BOLD, 0, 0, 0,
+                g_en ? DEFAULT_CHARSET : GB2312_CHARSET, OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                VARIABLE_PITCH | FF_SWISS, g_en ? "Arial" : "SimSun");
+        HGDIOBJ of = SelectObject(mdc, g_bakeFont);
+        SIZE sz; GetTextExtentPoint32A(mdc, label, (int)strlen(label), &sz);
+        OutlineTextOn(mdc, label, tx, (BTN_H - sz.cy) / 2 + sink, RGB(255, 216, 80));
+        SelectObject(mdc, of);
+        if (variant == SR_CV_DENY) BakeDenyRing(mdc);
+        SelectObject(mdc, o);
+        DeleteDC(mdc);
+        memcpy(g_cvs[variant], px, (size_t)BTN_W * BTN_H * 4);
+        BakeKeyScan(g_cvs[variant]);
+        ok = TRUE;
+    }
+    if (hb) DeleteObject(hb);
+    ReleaseDC(NULL, sdc);
+    return ok;
+}
+
+static BOOL SrBuildImages(void) {
+    if (g_srCvsBaked) return g_srImg[0] != 0;
+    for (int i = 0; i < SR_CV_COUNT; i++) {
+        g_cvs[i] = (unsigned char*)malloc((size_t)BTN_W * BTN_H * 4);
+        if (!g_cvs[i]) return FALSE;
+        if (!BakeButtonCanvas(i)) { LOG("bake canvas %d failed\n", i); return FALSE; }
+        {   // top-down 32bpp DIB for the per-frame GDI blit
+            BITMAPINFOHEADER bh; memset(&bh, 0, sizeof(bh));
+            bh.biSize = sizeof(bh); bh.biWidth = BTN_W; bh.biHeight = -BTN_H;
+            bh.biPlanes = 1; bh.biBitCount = 32; bh.biCompression = BI_RGB;
+            bh.biSizeImage = BTN_W * BTN_H * 4;
+            HDC sdc = GetDC(NULL); void* pb = NULL;
+            g_btnHb[i] = CreateDIBSection(sdc, (const BITMAPINFO*)&bh, DIB_RGB_COLORS, &pb, NULL, 0);
+            if (g_btnHb[i] && pb) memcpy(pb, g_cvs[i], (size_t)BTN_W * BTN_H * 4);
+            ReleaseDC(NULL, sdc);
+        }
+    }
+    for (int i = 0; i < SR_CV_COUNT; i++) {
+        g_srImg[i] = SrMakeImage(BTN_W, BTN_H, g_cvs[i]);
+        if (!g_srImg[i]) { LOG("image: variant %d failed\n", i); return FALSE; }
+    }
+    {   // DEBUG: dump canvas 0 as BMP next to the game for inspection
+        FILE* f = fopen("sr_canvas_dump.bmp", "wb");
+        if (f) {
+            BITMAPFILEHEADER fh; memset(&fh, 0, sizeof(fh));
+            fh.bfType = 0x4D42; fh.bfOffBits = 14 + 40;
+            fh.bfSize = fh.bfOffBits + (DWORD)BTN_W * BTN_H * 4;
+            BITMAPINFOHEADER bh2; memset(&bh2, 0, sizeof(bh2));
+            bh2.biSize = 40; bh2.biWidth = BTN_W; bh2.biHeight = BTN_H;
+            bh2.biPlanes = 1; bh2.biBitCount = 32;
+            fwrite(&fh, sizeof(fh), 1, f);
+            fwrite(&bh2, sizeof(bh2), 1, f);
+            fwrite(g_cvs[0], 1, (size_t)BTN_W * BTN_H * 4, f);
+            fclose(f);
+            LOG("debug: canvas dumped to sr_canvas_dump.bmp\n");
+        }
+    }
+    g_srCvsBaked = TRUE;
+    LOG("button: %d in-game images baked %dx%d (MemoryImage ctor %s)\n",
+        SR_CV_COUNT, BTN_W, BTN_H, g_en ? "EN" : "CN");
+    return TRUE;
+}
+
+// ---------------- engine ButtonWidget --------------------------------------
+// Our listener object is a single dword whose value is the vtable address
+// (engine only reads [listener]); the vtable lives in our DLL's .data.
+typedef void (__thiscall *AddWFn)(void*, void*);
+typedef void (__thiscall *RmWFn)(void*, void*);
+typedef void (__thiscall *SetRectFn)(void*, SrRect*);
+typedef void* (__cdecl *SrAllocFn)(int);
+typedef void (__thiscall *SrPBCtor)(void*, int, void*, void*);
+
+static void __fastcall BtnNop4(void* self, void* edx, int id) {
+    (void)self; (void)edx; (void)id;              // thiscall(id) ret 4 stub
+}
+static void __fastcall BtnNop8(void* self, void* edx, int a, int b) {
+    (void)self; (void)edx; (void)a; (void)b;   /* ButtonPress/ButtonDepress: 2 stack args -> ret 8 */
+}
+static void __fastcall BtnNopC(void* self, void* edx, int id, int x, int y) {
+    (void)self; (void)edx; (void)id; (void)x; (void)y;   // MouseMoving ret 0xC
+}
+static void __fastcall BtnClickStub(void* self, void* edx, int id) {
+    (void)self; (void)edx;
+    LOG("btn: engine ButtonClick id=%d (game thread)\n", id);
+    DoRefresh();
+}
+
+typedef void (__thiscall *SrDrawFn)(void*, void*);
+typedef void (__thiscall *SrImgDrawFn)(void* gfx, void* img, int x, int y);
+typedef void (__thiscall *SrSetColorFn)(void* gfx, const void* color);
+typedef void (__thiscall *SrSetByteFn)(void* gfx, int v);
+static SrDrawFn g_baseDraw = 0;
+static int g_dbgDraw = 0;
+// -- residue fix: the framebuffer we blit into ([gfx+4]) is a persistent
+// screen canvas that survives the store (the tank scene does not repaint
+// that static rock region), so our pill lingered after leaving the store.
+// The gfx+4 dest is NOT stable: different frames pass different DDImage
+// dests, so the pill can land in several canvases during one store visit.
+// Track up to SR_MAX_DEST dests per visit, capture the original rect pixels
+// before the first pill blit into each, and write them all back when the
+// store closes (RmStub -> SrBtnRemove).
+#define SR_MAX_DEST 8
+typedef struct {
+    DWORD          dest;
+    unsigned char  bg[BTN_W * BTN_H * 4];
+} SrBgSnap;
+static SrBgSnap g_bgSnap[SR_MAX_DEST];
+static int      g_bgCount = 0;
+static void __fastcall BtnDrawTramp(void* self, void* edx, void* gfx) {
+    (void)edx; (void)gfx;
+    int var = g_btnVariant; if (var < 0 || var >= SR_CV_COUNT) var = 0;
+    // Engine Draw is fully bypassed: our canvas blit below is the whole
+    // visual. Calling base Draw made the engine paint its own label text
+    // (double text) or, once the label was emptied, its default gold
+    // DialogButton image (yellow block under the pill) -- and those engine
+    // draws also lingered after leaving the store (they can land in a
+    // persistent surface). Skip it; Tick/click handling is not in Draw.
+    // g_baseDraw(self, gfx);
+    if (g_cvs[var]) {
+        // Direct framebuffer blit: gfx+4 is the store's 640x480 system-memory
+        // DDImage destination (+0x90 stride, +0xA4 bits, 32bpp) -- writing our
+        // canvas pixels there lands in the presented frame (OBS-visible),
+        // which GDI-into-window never survives.
+        DWORD dest = gfx ? *(DWORD*)((char*)gfx + 4) : 0;
+        if (dest >= 0x10000 && dest < 0x7FFEFFFF
+            && !IsBadReadPtr((void*)(dest + 0x90), 8)) {
+            int stride = *(int*)(dest + 0x90);
+            unsigned char* bits = *(unsigned char**)(dest + 0xA4);
+            int dw = *(int*)(dest + 0x24), dh = *(int*)(dest + 0x28);
+            if (bits && stride == dw * 4 && dw == 640 && dh == 480) {
+                // capture what was under our rect BEFORE the first pill blit
+                // into THIS dest (dests rotate -- keep one snapshot each)
+                int snap = -1;
+                for (int i = 0; i < g_bgCount; ++i)
+                    if (g_bgSnap[i].dest == dest) { snap = i; break; }
+                if (snap < 0 && g_bgCount < SR_MAX_DEST) {
+                    snap = g_bgCount++;
+                    g_bgSnap[snap].dest = dest;
+                    for (int y = 0; y < BTN_H; ++y)
+                        memcpy(g_bgSnap[snap].bg + (size_t)y * BTN_W * 4,
+                               bits + (size_t)(BTN_Y + y) * stride + (size_t)BTN_X * 4,
+                               BTN_W * 4);
+                }
+                const unsigned char* cv = g_cvs[var];
+                for (int y = 0; y < BTN_H; ++y) {
+                    unsigned char* row = bits + (size_t)(BTN_Y + y) * stride + (size_t)BTN_X * 4;
+                    const unsigned char* src = cv + (size_t)y * BTN_W * 4;
+                    for (int x = 0; x < BTN_W; ++x, row += 4, src += 4) {
+                        if (src[3] == 0) continue;           // keyed out
+                        row[0] = src[0]; row[1] = src[1]; row[2] = src[2]; row[3] = 255;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static DWORD g_btnVt[73];               // private copy of the product vt (73 slots: Draw uses slot 70 at +0x118)
+static DWORD g_btnLvt[7] = {            // ButtonListener vtable
+    (DWORD)BtnNop8,        // 0 ButtonPress (id, extra) -> ret 8
+    (DWORD)BtnNop8,        // 1 ButtonDepress (id, extra) -> ret 8
+    (DWORD)BtnClickStub,   // 2 ButtonClick
+    (DWORD)BtnNop4,        // 3 ButtonTick
+    (DWORD)BtnNop4,        // 4 MouseEnter
+    (DWORD)BtnNop4,        // 5 MouseLeave
+    (DWORD)BtnNopC,        // 6 MouseMoving(id,x,y)
+};
+// scalar/vector deleting dtors -> no-op: nothing must ever delete this
+// object (it lives in a static buffer, like GiftBox's MemoryImages).
+static void __fastcall BtnDtorStub(void* self, void* edx, int flags) {
+    (void)self; (void)edx; (void)flags;
+    LOG("btn: engine attempted delete -- ignored (static buffer) caller=%08X\n",
+        (DWORD)(uintptr_t)_ReturnAddress());
+}
+
+// ---- trace wrappers: log which widget vtable slots the engine hits (EN debug) ----
+static int (__fastcall *g_o42)(void*, void*);
+static int __fastcall T42(void* self, void* edx) {
+    int r = g_o42(self, edx);
+    LOG("trace: vt42 self=%08X -> %d\n", (DWORD)(uintptr_t)self, r & 0xFF);
+    return r;
+}
+static int (__fastcall *g_o17)(void*, void*);
+static int __fastcall T17(void* self, void* edx) {
+    return g_o17(self, edx);
+}
+static int (__fastcall *g_o54)(void*, void*, int, int, int);
+static int __fastcall T54(void* self, void* edx, int a, int b, int c) {
+    LOG("trace: vt54 self=%08X a=%d b=%d c=%d\n", (DWORD)(uintptr_t)self, a, b, c);
+    int r = g_o54(self, edx, a, b, c);
+    LOG("trace: vt54 done r=%d\n", r);
+    return r;
+}
+static int (__fastcall *g_o53)(void*, void*, int, int, int, int);
+static int __fastcall T53(void* self, void* edx, int a, int b, int c, int d) {
+    LOG("trace: vt53 self=%08X args %d %d %d %d\n", (DWORD)(uintptr_t)self, a, b, c, d);
+    int r = g_o53(self, edx, a, b, c, d);
+    LOG("trace: vt53 done r=%d\n", r);
+    return r;
+}
+// allocator exception details: the CN build's heap wrapper checks its
+// CALLER (our DLL return address) and faults on purpose -- log the fault
+// address so this stays provable in the log.
+static LONG WINAPI SrAllocCrash(EXCEPTION_POINTERS* ep) {
+    LOG("btn: alloc AV at %08X (exc %08X), ctx eip %08X\n",
+        (DWORD)(uintptr_t)ep->ExceptionRecord->ExceptionAddress,
+        ep->ExceptionRecord->ExceptionCode,
+        ep->ContextRecord->Eip);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+static DWORD g_btnLself[1] = { (DWORD)g_btnLvt };   // listener object
+static DWORD g_btn = 0;
+static BOOL  g_btnFailed = 0;
+static int   g_btnInWM = 0;
+static DWORD g_btnWM = 0;
+static int   g_btnStateLog = 0;
+
+static void SrBtnCreate(void) {
+    if (g_btn || g_btnFailed) return;
+    if (!g_app) { g_btnFailed = TRUE; return; }
+
+    DWORD srcVt   = g_imgBase + g_pbVtRva;
+    DWORD baseDr  = g_imgBase + g_pbBaseDrawRva;
+    if (!SrReadable((const void*)(uintptr_t)srcVt, sizeof(g_btnVt)) ||
+        !MemReadable((void*)baseDr, 0x20)) {
+        LOG("btn: vt %08X / baseDraw %08X unreadable\n", srcVt, baseDr);
+        g_btnFailed = TRUE; return;
+    }
+    memcpy(g_btnVt, (const void*)(uintptr_t)srcVt, sizeof(g_btnVt));
+    g_baseDraw = (SrDrawFn)(uintptr_t)baseDr;
+    g_btnVt[26] = (DWORD)BtnDrawTramp;  // logs enter/exit, then base ButtonWidget::Draw
+    g_btnVt[0] = (DWORD)BtnDtorStub;    // scalar deleting dtor
+    g_o42 = (int (__fastcall *)(void*, void*))g_btnVt[42]; g_btnVt[42] = (DWORD)T42;
+    g_o17 = (int (__fastcall *)(void*, void*))g_btnVt[17]; g_btnVt[17] = (DWORD)T17;
+    g_o54 = (int (__fastcall *)(void*, void*, int, int, int))g_btnVt[54]; g_btnVt[54] = (DWORD)T54;
+    g_o53 = (int (__fastcall *)(void*, void*, int, int, int, int))g_btnVt[53]; g_btnVt[53] = (DWORD)T53;
+
+    // NOTE: slot 1 (+4) is Widget::GetRect(Rect*) -- the WM's widget set
+    // comparator calls it (0x576340 -> 0x576358 `call [vt+4]`, then compares
+    // rects via 0x589A50 and crashes on a NULL result).  It must stay the
+    // original function; only slot 0 is the deleting dtor.
+
+    DWORD font = Rd32(g_imgBase + g_pbFontSlotRva);
+    if (!HeapPtr(font)) { LOG("btn: font slot %08X empty\n",
+        g_imgBase + g_pbFontSlotRva); g_btnFailed = TRUE; return; }
+
+    // The game's heap wrapper (0x62CAC8) faults on purpose when its caller
+    // is outside the game image (CN protection).  Allocate NOTHING: the
+    // button lives in a static buffer, exactly like GiftBox's MemoryImages
+    // (zeroed, ctor fills it, and the dtor stubs above keep the engine from
+    // ever deleting it -- we remove it from the WM ourselves before the WM
+    // dies).
+    // NOTE: g_pbCtorVa / g_pbAllocVa are FULL VAs (0x495670 / 0x62CAC8) --
+    // never add g_imgBase (that bug produced the 0x895670 exec-AV).
+    static unsigned char g_btnBuf[0x200];
+    memset(g_btnBuf, 0, sizeof(g_btnBuf));
+    DWORD btn = (DWORD)(uintptr_t)g_btnBuf;
+    LOG("btn: using static buffer %08X (game allocator bypassed)\n", btn);
+    __try {
+        ((SrPBCtor)(uintptr_t)g_pbCtorVa)((void*)(uintptr_t)btn,
+            0x66, (void*)g_btnLself, (void*)font);
+    } __except (SrAllocCrash(GetExceptionInformation())) {
+        LOG("btn: ctor crashed\n");
+        g_btnFailed = TRUE; return;
+    }
+    LOG("btn: step2 ctor returned, vptr=%08X want=%08X\n",
+        Rd32(btn), g_imgBase + g_pbVtRva);
+    DWORD wantVt = g_imgBase + g_pbVtRva;
+    if (Rd32(btn) != wantVt) {
+        LOG("btn: vtable mismatch %08X want %08X\n", Rd32(btn), wantVt);
+        g_btnFailed = TRUE; return;
+    }
+    // swap in our private vtable (base Draw at slot 26, everything else same)
+    __try {
+        *(volatile DWORD*)(btn) = (DWORD)g_btnVt;
+        LOG("btn: step3 vt swapped\n");
+        // rect + image + state overrides (all base/subclass fields, both builds)
+        SrRect r = { BTN_X, BTN_Y, BTN_W, BTN_H };
+        ((SetRectFn)(uintptr_t)g_btnVt[39])((void*)(uintptr_t)btn, &r);
+        LOG("btn: step4 rect set\n");
+        *(volatile BYTE*)(btn + 0x119)  = 0;    // visible
+        *(volatile BYTE*)(btn + 0x66)   = 0;    // mouse-over
+        *(volatile BYTE*)(btn + 0x68)   = 0;
+        *(volatile BYTE*)(btn + 0x69)   = 0;    // pressed
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        LOG("btn: setup crashed (seh %08X)\n", GetExceptionCode());
+        g_btnFailed = TRUE; return;
+    }
+    LOG("btn: step5 setup ok\n");
+    g_btn = btn; g_btnVariant = -1;
+    LOG("btn: ButtonWidget %08X ready (ctor %08X obj %d font %08X, "
+        "vt copy slot26 -> base Draw %08X)\n",
+        btn, g_pbCtorVa, g_pbObjSize, font, baseDr);
+    if (!SrBuildImages()) { g_btnFailed = TRUE; return; }
+    // btn+0xC4 is NOT an Image: the base Draw creates its own Font (vptr
+    // 0x699EE4, GDI "Arial Unicode MS") there when it is zero and
+    // btn+0xB8 > 0 (0x586082..0x58612A).  Leave it zero, just enable that.
+    __try {
+        *(volatile DWORD*)(g_btn + 0xB8) = 1;
+        // label: btn+0xA4 is a WCHAR string (ctor 0x410670: inline wchar buf
+        // at +4 (cap 7 wchars), len at +0x14, cap at +0x18).  "\u5237\u65B0 100"
+        static const wchar_t kLbl[] = { 0x5237, 0x65B0, L' ', L'1', L'0', L'0', 0 };
+        memcpy((void*)(uintptr_t)(g_btn + 0xA4 + 4), kLbl, sizeof kLbl);
+        *(volatile DWORD*)(g_btn + 0xA4 + 0x14) = 0;   // empty label: engine must not draw its own text
+        *(volatile DWORD*)(g_btn + 0xA4 + 0x18) = 7;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        LOG("btn: B8/label setup crashed\n"); g_btnFailed = TRUE; return;
+    }
+    // colors: base Draw calls Graphics::SetColor with entries of the vector at
+    // btn+0x6C (16-byte Color each: r,g,b,a dwords; index 0 normal, 1 pressed).
+    // Make every entry white so the label reads on the dark pill.
+    __try {
+        DWORD data = Rd32(btn + 0x6C + 0xC);
+        DWORD end  = Rd32(btn + 0x6C + 0x10);
+        int n = (int)((end - data) / 16);
+        if (data && n > 0 && n <= 16 && MemReadable((void*)(uintptr_t)data, n * 16)) {
+            for (int i = 0; i < n; i++) {
+                volatile DWORD* c = (volatile DWORD*)(uintptr_t)(data + i * 16);
+                c[0] = 255; c[1] = 255; c[2] = 255; c[3] = 255;
+            }
+            LOG("btn: colors %d entries -> white at %08X\n", n, data);
+        } else {
+            LOG("btn: color vector odd (data %08X end %08X)\n", data, end);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        LOG("btn: color patch crashed\n");
+    }
+    LOG("btn: step6 B8=1 + label set\n");
+}
+
+static LONG WINAPI SrAddCrash(EXCEPTION_POINTERS* ep) {
+    LOG("btn: AddWidget crash exc=%08X at %08X eip=%08X\n",
+        ep->ExceptionRecord->ExceptionCode,
+        (DWORD)(uintptr_t)ep->ExceptionRecord->ExceptionAddress,
+        ep->ContextRecord->Eip);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+static void SrBtnAdd(DWORD wm) {
+    if (!g_btn || g_btnInWM || !HeapPtr(wm)) return;
+    DWORD wmv = Rd32(wm);
+    if (!InImg(wmv)) return;
+    DWORD addw = Rd32(wmv + 3 * 4);      // WM vtable slot 3 = AddWidget
+    if (!InImg(addw)) return;
+    BOOL ok = FALSE;
+    __try {
+        ((AddWFn)(uintptr_t)addw)((void*)(uintptr_t)wm, (void*)(uintptr_t)g_btn);
+        ok = TRUE;
+    } __except (SrAddCrash(GetExceptionInformation())) {
+        LOG("btn: AddWidget crashed (seh %08X)\n", GetExceptionCode());
+    }
+    if (ok) {
+        g_btnInWM = 1; g_btnWM = wm; g_btnVariant = -1;
+        LOG("btn: added to WM %08X (id 102, rect %d,%d %dx%d, after store's "
+            "children = drawn topmost)\n", wm, BTN_X, BTN_Y, BTN_W, BTN_H);
+    } else {
+        g_btnFailed = TRUE;
+    }
+}
+
+// runs on the game thread from RmStub: RemoveStoreScreen is about to run --
+// the exact context the game itself removes widgets in, so this is safe.
+// detach the widget from the WM it currently lives in (game thread only);
+// idempotent, does not touch the background snapshots
+static void WmDetach(void) {
+    if (!g_btnInWM) return;
+    g_btnInWM = 0;
+    DWORD wm = g_btnWM; g_btnWM = 0;
+    if (!g_btn || !wm || !HeapPtr(wm)) return;
+    DWORD wmv = Rd32(wm);
+    if (!InImg(wmv)) return;
+    DWORD rmw = Rd32(wmv + 4 * 4);       // WM vtable slot 4 = RemoveWidget
+    if (!InImg(rmw)) return;
+    __try {
+        ((RmWFn)(uintptr_t)rmw)((void*)(uintptr_t)wm, (void*)(uintptr_t)g_btn);
+        LOG("btn: removed from WM %08X\n", wm);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        LOG("btn: RemoveWidget crashed (seh %08X)\n", GetExceptionCode());
+    }
+}
+
+// write every captured background snapshot back (pill pixels out)
+static void BgRestoreAll(void) {
+    for (int i = 0; i < g_bgCount; ++i) {
+        DWORD dest = g_bgSnap[i].dest;
+        if (dest < 0x10000 || dest >= 0x7FFEFFFF
+            || IsBadWritePtr((void*)(dest + 0x90), 8)) continue;
+        int stride = *(int*)(dest + 0x90);
+        unsigned char* bits = *(unsigned char**)(dest + 0xA4);
+        if (bits && stride == 640 * 4 && !IsBadWritePtr(bits, 640 * 480 * 4)) {
+            for (int y = 0; y < BTN_H; ++y)
+                memcpy(bits + (size_t)(BTN_Y + y) * stride + (size_t)BTN_X * 4,
+                       g_bgSnap[i].bg + (size_t)y * BTN_W * 4, BTN_W * 4);
+            LOG("btn: background restored under button (dest %08X)\n", dest);
+        }
+    }
+    if (g_bgCount > 1)
+        LOG("btn: %d distinct dests this visit\n", g_bgCount);
+    g_bgCount = 0;
+}
+
+static void SrBtnRemove(void) {
+    // restore the pixels our pill replaced, else they linger on the tank;
+    // the dest rotates across frames, so write every snapshot back
+    BgRestoreAll();
+    WmDetach();
+}
+
+// per-frame (game thread, from StoreUpdTick): create once, add on open,
+// follow the engine's own over/down state bytes for the image variant.
 static HWND g_hwnd = 0;
+
+static void SrBtnTick(DWORD store) {
+    if (g_btnFailed || !store) return;
+    // Only the real SHOP keeps the button: StoreScreen also builds the VT
+    // tank top-bar screen (created right after the shop closes, reusing the
+    // same heap slot), and the button must not appear there.  The shop
+    // pauses the board while it is open; the top bar does not (pause reads
+    // 0 in it).  NOTE: do not require store+mApp here -- the top-bar screen
+    // fails that read and silently skipped the detach below, leaving the
+    // pill drawn in the tank view.
+    if (g_app) {
+        DWORD board = 0, pause = 0;
+        if (SRead32(g_app + g_offBoard, &board) && board
+            && SRead32(board + g_offPause, &pause) && !(pause & 0xFF)) {
+            if (g_btnInWM) {
+                BgRestoreAll();
+                WmDetach();
+                LOG("btn: board unpaused outside shop -- detached\n");
+            }
+            return;
+        }
+    }
+    {   // diagnostic heartbeat: is Update still running, and what does pause read?
+        static DWORD s_lastHb = 0;
+        DWORD now = GetTickCount();
+        if (now - s_lastHb > 5000) {
+            s_lastHb = now;
+            DWORD b = 0, p = 0;
+            SRead32(g_app + g_offBoard, &b);
+            if (b) SRead32(b + g_offPause, &p);
+            DWORD mss = 0, vtbl = 0;
+            SRead32(g_app + g_offStore, &mss);
+            SRead32(store, &vtbl);
+            LOG("tick: store=%08X vt=%08X mss=%08X eq=%u pause=%u inWM=%u\n",
+                store, vtbl, mss, (DWORD)(mss == store), p & 0xFF, (DWORD)g_btnInWM);
+        }
+    }
+    g_btnHwnd = g_hwnd;
+    if (!g_btn) SrBtnCreate();
+    if (!g_btn) return;
+    if (!g_btnInWM) {
+        DWORD wm = 0;
+        if (SRead32(store + g_ssWmOff, &wm) && HeapPtr(wm)) SrBtnAdd(wm);
+    }
+    if (!g_btnInWM) return;
+    BYTE over = 0, down = 0;
+    // The engine's own over/down bytes are unreliable on our widget
+    // ([btn+0x69] reads 1 on plain hover), so derive both from the real
+    // cursor + physical button state.
+    if (g_btnHwnd) {
+        POINT p; GetCursorPos(&p);
+        if (ScreenToClient(g_btnHwnd, &p)
+            && p.x >= BTN_X && p.x < BTN_X + BTN_W
+            && p.y >= BTN_Y && p.y < BTN_Y + BTN_H) {
+            over = 1;
+            if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) down = 1;
+        }
+    }
+    DWORD now = GetTickCount();
+    int want = SR_CV_NORMAL;
+    if (down) want = SR_CV_PRESS;
+    else if (over) want = SR_CV_HOVER;
+    if (now - (DWORD)g_denyAt < 600) want = SR_CV_DENY;
+    else if (want == SR_CV_NORMAL && now - (DWORD)g_okAt < 600) want = SR_CV_HOVER;
+    if (want != g_btnVariant) {
+        // (btn+0xC4 must stay the engine-created Font, not our MemoryImage)
+        g_btnVariant = want;
+        if (g_btnStateLog < 16) { ++g_btnStateLog;
+            LOG("btn: state over=%u down=%u -> image %d\n", over, down, want); }
+    }
+}
+
+// ---------------- pending-refresh executors (F5 path) ----------------------
+#define WM_REFRESH (WM_APP + 0x73)
+
 static HHOOK g_msgHook = 0;
 static DWORD g_gameTid = 0;
-static volatile LONG g_pending = 0;      // click waiting for the game thread
-static volatile LONG g_inExec = 0;       // re-entrancy guard
+static volatile LONG g_pending = 0;
+static volatile LONG g_inExec = 0;
 
-// Every click sets g_pending and PostMessage()s the game window.  The
-// WH_GETMESSAGE hook below is the primary executor, but some sessions
-// showed NO trace of the message ever reaching it, so the hot-patchable
-// user32 message functions (all start with 8B FF 55 8B EC on Win10 x86)
-// carry the SAME request as a second, pump-independent path.  Whichever
-// executor runs first clears g_pending, so the refresh happens exactly once.
+// pump-path watcher: StoreScreen::Update stops running once the shop closes,
+// so the last painted pill would stay in the canvas.  Poll the board pause
+// byte from the message-pump hook (still the game thread) and clean up.
+static void ExitWatch(void) {
+    if (GetCurrentThreadId() != g_gameTid) return;
+    static DWORD s_last = 0;
+    DWORD now = GetTickCount();
+    if (now - s_last < 60) return;
+    s_last = now;
+    static int s_dbg = 0;
+    if (s_dbg < 40) {
+        DWORD b0 = 0, p0 = 0;
+        BOOL okb = g_app ? SRead32(g_app + g_offBoard, &b0) : 0;
+        if (okb && b0) SRead32(b0 + g_offPause, &p0);
+        ++s_dbg;
+        LOG("ew dbg: app=%08X inWM=%d board=%08X okb=%d pause=%u\n",
+            g_app, g_btnInWM, b0, (int)okb, p0 & 0xFF);
+    }
+    if (!g_app || !g_btnInWM) return;
+    DWORD board = 0, pause = 0;
+    if (!SRead32(g_app + g_offBoard, &board) || !board) return;
+    if (!SRead32(board + g_offPause, &pause)) return;
+    if (pause & 0xFF) return;
+    LOG("exit: board unpaused (shop closed) -- restore + detach\n");
+    BgRestoreAll();
+    WmDetach();
+}
+
 static void ExecPendingIfAny(void) {
-    if (GetCurrentThreadId() != g_gameTid) return;   // non-game pumps: ignore
-    if (!InterlockedExchange(&g_pending, 0)) return; // consume only on game thread
+    if (GetCurrentThreadId() != g_gameTid) return;
+    if (!InterlockedExchange(&g_pending, 0)) return;
     if (InterlockedExchange(&g_inExec, 1)) return;
     LOG("exec: pending refresh dispatched (thread path)\n");
     DoRefresh();
     InterlockedExchange(&g_inExec, 0);
 }
 
-// called every frame from StoreScreen::Update via UpdStub -- this IS the
-// game thread.  The call itself is the liveness proof: Update runs only
-// while the store screen exists.  g_updLastTick is the store's heartbeat;
-// the watcher shows the button purely from it (freed-object false positives
-// are impossible by construction).  Also runs any pending refresh.
-static volatile DWORD g_updLastTick = 0;
-// Validate the static InitializeStoreButtons pointer once.  Shared by
-// DoRefresh and the store-open reseed path below.
 static DWORD EnsureISB(void) {
     if (g_isb) return g_isb;
     if (g_isbVa && MemReadable((void*)g_isbVa, 0x20)) {
@@ -774,14 +1449,15 @@ static DWORD EnsureISB(void) {
     return g_isb;
 }
 
+static volatile DWORD g_updLastTick = 0;
+
 static void StoreUpdTick(void) {
     InterlockedExchange((volatile LONG*)&g_updLastTick, GetTickCount());
-    g_storeLive = g_updThis;              // ecx: the live store screen, by definition
+    g_storeLive = g_updThis;              // ecx: the live store screen
 
     // store (re)opened and the player has refreshed before: re-roll the
     // saved seed ONCE on the first Update frame so the refreshed fish are
-    // what the player sees again (the ctor already ran ISB(0), which shows
-    // the original set for one frame -- imperceptible at 60 fps).
+    // what the player sees again.
     if (g_needReseed && g_updThis) {
         DWORD isb = EnsureISB();
         if (isb) {
@@ -797,8 +1473,7 @@ static void StoreUpdTick(void) {
         }
     }
 
-    // EN backup capture: the Update frame hands us the live store every
-    // frame -- read its mApp member if the app pointer is still unknown
+    // EN backup capture: read the live store's mApp if app is still unknown
     if (!g_app && g_updThis) {
         DWORD a = 0;
         if (SRead32(g_updThis + g_ssMApp, &a) && AppLooksValidEN(a)) {
@@ -806,6 +1481,10 @@ static void StoreUpdTick(void) {
             LOG("app: EN app %08X captured from store Update frame\n", a);
         }
     }
+
+    // the engine button: create once, add on open, follow hover/press state
+    SrBtnTick(g_updThis);
+
     g_updThis = 0;
     if (InterlockedExchange(&g_pending, 0)) {
         if (!InterlockedExchange(&g_inExec, 1)) {
@@ -823,6 +1502,7 @@ __declspec(naked) static void PeekAStub(void) {
         pushfd
         pushad
         call ExecPendingIfAny
+        call ExitWatch
         popad
         popfd
         jmp [g_pmATramp]
@@ -833,6 +1513,7 @@ __declspec(naked) static void PeekWStub(void) {
         pushfd
         pushad
         call ExecPendingIfAny
+        call ExitWatch
         popad
         popfd
         jmp [g_pmWTramp]
@@ -843,6 +1524,7 @@ __declspec(naked) static void GetMAStub(void) {
         pushfd
         pushad
         call ExecPendingIfAny
+        call ExitWatch
         popad
         popfd
         jmp [g_gmATramp]
@@ -853,6 +1535,7 @@ __declspec(naked) static void GetMWStub(void) {
         pushfd
         pushad
         call ExecPendingIfAny
+        call ExitWatch
         popad
         popfd
         jmp [g_gmWTramp]
@@ -863,7 +1546,6 @@ static LRESULT CALLBACK GetMsgProc(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION && lp) {
         MSG* m = (MSG*)lp;
         if (m->message == WM_REFRESH && m->hwnd == g_hwnd) {
-            // only execute if this hook is the one consuming the request
             if (InterlockedExchange(&g_pending, 0)) {
                 LOG("exec: WM_REFRESH seen by WH_GETMESSAGE\n");
                 if (!InterlockedExchange(&g_inExec, 1)) {
@@ -871,18 +1553,23 @@ static LRESULT CALLBACK GetMsgProc(int code, WPARAM wp, LPARAM lp) {
                     InterlockedExchange(&g_inExec, 0);
                 }
             }
-            m->message = WM_NULL;        // neutralise, do not dispatch
-            return 1;                    // swallow
+            m->message = WM_NULL;
+            return 1;
         }
+    }
+    if (code == HC_ACTION) {
+        // user32 Peek/GetMessage detours cannot be installed on every system
+        // (Win11 user32 starts with an E9 thunk here), so the pump watchdog
+        // also runs from this hook: it is called on the game thread for every
+        // retrieved message.  StoreScreen::Update stops as soon as the shop
+        // closes, so a close path that skips RemoveStoreScreen (e.g. a screen
+        // switch) used to leave the pill painted in the tank view.
+        ExecPendingIfAny();
+        ExitWatch();
     }
     return CallNextHookEx(g_msgHook, code, wp, lp);
 }
 
-// Executor #3: WH_CALLWNDPROC + SendMessageA.  Sent messages bypass the
-// queue entirely (delivered synchronously during the target thread's pump),
-// so a hijacked GetMessage/PeekMessage cannot swallow them -- this is the
-// channel that works when the Steam build's pre-patched user32 pumps eat
-// posted messages.
 static HHOOK g_cwpHook = 0;
 static LRESULT CALLBACK CWPProc(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION && lp) {
@@ -897,24 +1584,42 @@ static LRESULT CALLBACK CWPProc(int code, WPARAM wp, LPARAM lp) {
             }
         }
     }
+    if (code == HC_ACTION) {
+        ExecPendingIfAny();
+        ExitWatch();
+    }
     return CallNextHookEx(g_cwpHook, code, wp, lp);
 }
 
-// request a refresh: set the flag, then wake the game thread on every
-// channel available.  Exactly-once is guaranteed by the atomic pending.
-// NOTE: the store Update-frame executor needs no wake-up at all -- it
-// consumes the flag on its own next frame; the messages are just faster.
-static void RequestRefresh(void) {
-    InterlockedExchange(&g_pending, 1);
-    if (g_hwnd) {
-        PostMessageA(g_hwnd, WM_REFRESH, 0, 0);   // queue path (may be eaten)
-        SendMessageA(g_hwnd, WM_REFRESH, 0, 0);   // sent path (may be filtered)
-        // return value is the game wndproc's, meaningless for WM_APP -- no
-        // error logging here; the Update-frame executor is the backstop.
+// Steam overlay hooks PeekMessage/GetMessage, so the user32 tramp detours are
+// skipped there (E9 thunks) and WH_GETMESSAGE stops firing after the loader
+// swap.  Subclass the game window instead: every dispatched message (mouse
+// move/click...) still arrives on the game thread, which is enough to poll the
+// board pause byte and clean up a store that closed via a screen switch.
+static WNDPROC g_oldWndProc = 0;
+static LRESULT CALLBACK SrWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    static int n = 0;
+    int k = (n < 40) ? ++n : 0;
+    __try {
+        if (k) LOG("wndproc: enter msg %04X wp=%08X old=%08X\n", m, (DWORD)wp, (DWORD)(uintptr_t)g_oldWndProc);
+        if (m != WM_REFRESH) { ExecPendingIfAny(); ExitWatch(); }
+        LRESULT r = CallWindowProcA(g_oldWndProc, h, m, wp, lp);
+        if (k) LOG("wndproc: msg %04X -> %08X\n", m, (DWORD)r);
+        return r;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        LOG("wndproc: seh %08X msg %04X\n", GetExceptionCode(), m);
+        return DefWindowProcA(h, m, wp, lp);
     }
 }
 
-// hot-patch the four x86 user32 message pumps as the backup executor
+static void RequestRefresh(void) {
+    InterlockedExchange(&g_pending, 1);
+    if (g_hwnd) {
+        PostMessageA(g_hwnd, WM_REFRESH, 0, 0);
+        SendMessageA(g_hwnd, WM_REFRESH, 0, 0);
+    }
+}
+
 static void InstallPumpDetours(void) {
     HMODULE u32 = GetModuleHandleA("user32.dll");
     if (!u32) return;
@@ -935,243 +1640,10 @@ static void InstallPumpDetours(void) {
     }
 }
 
-// ---------------- overlay button ----------------
-// Art-space rect (640x480 artwork): just above the castle slot at the right,
-// the red box drawn in the user's screenshot (508..597 x 289..314), enlarged.
-#define BTN_X 477
-#define BTN_Y 277
-#define BTN_W 150
-#define BTN_H 50
-#define CK_KEY RGB(1, 2, 3)
-
-// (g_ov and g_storeOpen are defined with the store hooks above -- the
-// game-thread stubs need them)
-static POINT g_clientOrg;            // artwork origin in screen coords
-static HBITMAP g_bagBmp = 0;         // shell-bag icon captured from the live game
-static int     g_bagW = 0, g_bagH = 0;
-static HBITMAP g_btnN = 0, g_btnH = 0, g_btnP = 0;   // plate states
-static int     g_btnW = 0, g_btnHgt = 0;
-static BOOL    g_hover = FALSE;
-static volatile LONG g_pressed = 0;      // left button held on the button
-static int     g_lastSig = -1;           // last painted visual-state signature
-static HFONT   g_font = 0;
-
-static void RepositionOverlay(void) {
-    if (!g_ov || !g_hwnd) return;
-    POINT o = { 0, 0 }; ClientToScreen(g_hwnd, &o);
-    g_clientOrg = o;
-    SetWindowPos(g_ov, NULL, o.x + BTN_X, o.y + BTN_Y, BTN_W, BTN_H,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
-}
-
-static HBITMAP LoadDibBitmap(const unsigned char* dib, int* wOut, int* hOut) {
-    const BITMAPINFOHEADER* bih = (const BITMAPINFOHEADER*)dib;
-    HDC sdc = GetDC(NULL);
-    void* pbits = NULL;
-    HBITMAP hb = CreateDIBSection(sdc, (const BITMAPINFO*)bih,
-                                  DIB_RGB_COLORS, &pbits, NULL, 0);
-    ReleaseDC(NULL, sdc);
-    if (hb && pbits) {
-        memcpy(pbits, dib + sizeof(BITMAPINFOHEADER), bih->biSizeImage);
-        if (wOut) *wOut = bih->biWidth;
-        if (hOut) *hOut = bih->biHeight;
-    }
-    return hb;
-}
-
-// the golden shell is the game's OWN image (images/storeshell.gif), embedded
-// above as a 24-bit DIB; its navy background is pre-keyed to RGB(1,0,0).
-// No screen scraping -- works before the store ever renders, CN and EN alike.
-static void LoadShellIcon(void) {
-    if (g_bagBmp) return;
-    g_bagBmp = LoadDibBitmap(g_shellDib, &g_bagW, &g_bagH);
-    if (!g_bagBmp) { LOG("icon: CreateDIBSection failed\n"); return; }
-    LOG("icon: golden shell loaded from embedded game art %dx%d\n", g_bagW, g_bagH);
-}
-
-static void LoadButtonPlates(void) {
-    if (g_btnN) return;
-    g_btnN = LoadDibBitmap(g_btnNormal, &g_btnW, &g_btnHgt);
-    g_btnH = LoadDibBitmap(g_btnHover, NULL, NULL);
-    g_btnP = LoadDibBitmap(g_btnPress, NULL, NULL);
-    LOG("icon: button plates loaded %dx%d (normal/hover/press)\n",
-        g_btnW, g_btnHgt);
-}
-
-static void OutlineTextA(HDC dc, const char* s, int x, int y, COLORREF col) {
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, RGB(0, 0, 0));
-    TextOutA(dc, x - 1, y, s, (int)strlen(s));
-    TextOutA(dc, x + 1, y, s, (int)strlen(s));
-    TextOutA(dc, x, y - 1, s, (int)strlen(s));
-    TextOutA(dc, x, y + 1, s, (int)strlen(s));
-    SetTextColor(dc, col);
-    TextOutA(dc, x, y, s, (int)strlen(s));
-}
-
-static LRESULT CALLBACK OvProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    switch (m) {
-    case WM_CREATE: {
-        SetLayeredWindowAttributes(h, CK_KEY, 235, LWA_COLORKEY | LWA_ALPHA);
-        g_font = CreateFontA(-20, 0, 0, 0, FW_BOLD, 0, 0, 0,
-                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                             VARIABLE_PITCH | FF_SWISS, "Arial");
-        SetTimer(h, 1, 100, NULL);
-        return 0;
-    }
-    case WM_SR_VIS:                      // posted by the ctor/rm stubs: instant
-        RepositionOverlay();
-        ShowWindow(h, w ? SW_SHOWNOACTIVATE : SW_HIDE);
-        return 0;
-    case WM_TIMER:
-        RepositionOverlay();
-        LoadShellIcon();
-        LoadButtonPlates();
-        // repaint only when the visual state actually changes -- constant
-        // invalidation made the price text flicker on the layered window
-        {
-            DWORD now = GetTickCount();
-            int sig = ((int)g_hover << 0)
-                    | ((int)g_pressed << 1)
-                    | (((now - (DWORD)g_denyAt)   < 600) << 2)
-                    | (((now - (DWORD)g_okAt)     < 600) << 3);
-            if (sig != (int)g_lastSig) {
-                g_lastSig = sig;
-                InvalidateRect(h, NULL, FALSE);
-            }
-        }
-        return 0;
-    case WM_PAINT: {
-        // game-art button: the DialogButton2.gif purple pill plate in three
-        // states -- normal / hover (gold, like the lit-up 虚拟鱼缸 button) /
-        // pressed (darkened AND shifted 2px down, the game's own sink look).
-        // Golden shell icon (storeshell.gif) + price text on top.
-        PAINTSTRUCT ps;
-        HDC dc = BeginPaint(h, &ps);
-        HBRUSH key = CreateSolidBrush(CK_KEY);
-        FillRect(dc, &ps.rcPaint, key);           // colour-key: fully transparent
-        DeleteObject(key);
-        RECT rc; GetClientRect(h, &rc);
-        DWORD now = GetTickCount();
-        BOOL pressed = g_pressed != 0;
-        BOOL deny    = (now - (DWORD)g_denyAt)   < 600;
-        BOOL ok      = (now - (DWORD)g_okAt)     < 600;
-
-        HBITMAP plate = pressed ? g_btnP : (g_hover || ok) ? g_btnH : g_btnN;
-        if (plate && pTB) {
-            HDC mdc = CreateCompatibleDC(dc);
-            HGDIOBJ op = SelectObject(mdc, plate);
-            // pressed: the whole plate sinks 2 pixels, like in-game buttons
-            pTB(dc, 0, pressed ? 2 : 0, rc.right, rc.bottom - (pressed ? 2 : 0),
-                mdc, 0, 0, g_btnW, g_btnHgt, RGB(1, 0, 0));
-            SelectObject(mdc, op);
-            DeleteDC(mdc);
-        }
-        if (deny) {                    // not-enough-shells flash
-            HPEN pen = CreatePen(PS_SOLID, 3, RGB(255, 70, 40));
-            HGDIOBJ o1 = SelectObject(dc, pen);
-            HGDIOBJ o2 = SelectObject(dc, GetStockObject(NULL_BRUSH));
-            RoundRect(dc, 1, 1, rc.right - 1, rc.bottom - 1, 26, 26);
-            SelectObject(dc, o2); SelectObject(dc, o1);
-            DeleteObject(pen);
-        }
-
-        // golden shell icon (the game's own storeshell.gif) at the left
-        int tx = 14;
-        if (g_bagBmp) {
-            HDC mdc = CreateCompatibleDC(dc);
-            HGDIOBJ ob = SelectObject(mdc, g_bagBmp);
-            int ih = rc.bottom - 12;
-            int iw = g_bagW * ih / (g_bagH ? g_bagH : 1);
-            if (iw > 38) { iw = 38; ih = g_bagH * iw / g_bagW; }
-            int by = (rc.bottom - ih) / 2 + (pressed ? 2 : 0);
-            pTB(dc, 14, by, iw, ih, mdc, 0, 0, g_bagW, g_bagH, RGB(1, 0, 0));
-            SelectObject(mdc, ob);
-            DeleteDC(mdc);
-            tx = 14 + iw + 8;
-        }
-        // price text (sinks with the button when pressed)
-        char price[16]; sprintf_s(price, 16, "%d", REFRESH_COST);
-        HGDIOBJ of = SelectObject(dc, g_font);
-        SIZE sz; GetTextExtentPoint32A(dc, price, (int)strlen(price), &sz);
-        OutlineTextA(dc, price, tx, (rc.bottom - sz.cy) / 2 + (pressed ? 2 : 0),
-                     RGB(255, 216, 80));
-        SelectObject(dc, of);
-        EndPaint(h, &ps);
-        return 0;
-    }
-    case WM_DESTROY:
-        KillTimer(h, 1);
-        return 0;
-    }
-    return DefWindowProcA(h, m, w, l);
-}
-
-// follow the game window pixel-for-pixel (same mechanism as the pager strip)
-static void CALLBACK OnGameMoved(HWINEVENTHOOK, DWORD, HWND hwnd,
-                                 LONG idObject, LONG, DWORD, DWORD) {
-    if (hwnd == g_hwnd && idObject == OBJID_WINDOW) RepositionOverlay();
-}
-
-// ---- button clicks WITHOUT focus change: the overlay window is purely
-// click-through (WS_EX_TRANSPARENT); a low-level mouse hook watches the
-// button rect, eats the click before delivery and queues the refresh.
-// The game window stays foreground the whole time -- no dimming, no pause.
-static HHOOK g_mouseHook = 0;
-static BOOL InBtnRect(POINT pt) {
-    if (!g_hwnd) return FALSE;
-    return pt.x >= g_clientOrg.x + BTN_X && pt.x < g_clientOrg.x + BTN_X + BTN_W
-        && pt.y >= g_clientOrg.y + BTN_Y && pt.y < g_clientOrg.y + BTN_Y + BTN_H;
-}
-static LRESULT CALLBACK MouseProc(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION && lp) {
-        POINT pt = ((MOUSEHOOKSTRUCT*)lp)->pt;
-        if (wp == WM_MOUSEMOVE) {
-            BOOL hov = g_storeOpen && InBtnRect(pt);
-            if (hov != (BOOL)g_hover) {
-                g_hover = hov;
-                if (g_ov) InvalidateRect(g_ov, NULL, FALSE);
-            }
-            return CallNextHookEx(g_mouseHook, code, wp, lp);
-        }
-        if (wp == WM_LBUTTONDOWN && g_storeOpen && InBtnRect(pt)) {
-            LOG("click: LL mouse hook captured button click\n");
-            InterlockedExchange(&g_pressed, 1);   // stay sunk while held
-            if (g_ov) InvalidateRect(g_ov, NULL, FALSE);
-            RequestRefresh();
-            return 1;                             // swallow: game never sees it
-        }
-        if (wp == WM_LBUTTONUP && (volatile LONG)g_pressed) {
-            InterlockedExchange(&g_pressed, 0);   // release: pop back up
-            if (g_ov) InvalidateRect(g_ov, NULL, FALSE);
-        }
-    }
-    return CallNextHookEx(g_mouseHook, code, wp, lp);
-}
-
-static DWORD WINAPI OverlayThread(LPVOID) {
-    WNDCLASSA wc; memset(&wc, 0, sizeof(wc));
-    wc.lpfnWndProc = OvProc;
-    wc.hInstance = GetModuleHandleA(NULL);
-    wc.lpszClassName = "StoreRefreshBtn";
-    RegisterClassA(&wc);
-    g_ov = CreateWindowExA(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW
-                           | WS_EX_NOACTIVATE,
-        "StoreRefreshBtn", "", WS_POPUP, 0, 0, BTN_W, BTN_H,
-        g_hwnd, 0, wc.hInstance, 0);
-    if (!g_ov) { LOG("overlay create failed\n"); return 0; }
-    RepositionOverlay();
-    LOG("overlay hwnd=%08X owner=%08X (click-through, F5 = refresh)\n",
-        (DWORD)g_ov, (DWORD)g_hwnd);
-    SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
-                    NULL, OnGameMoved, GetCurrentProcessId(), 0,
-                    WINEVENT_OUTOFCONTEXT);
-    RegisterHotKey(NULL, 1, 0, VK_F5);      // thread-local hotkey: WM_HOTKEY
+// ---------------- hotkey ----------------
+static DWORD WINAPI HotkeyThread(LPVOID) {
+    if (!RegisterHotKey(NULL, 1, 0, VK_F5)) return 0;
     LOG("hotkey: F5 registered\n");
-    g_mouseHook = SetWindowsHookExA(WH_MOUSE_LL, MouseProc,
-                                    GetModuleHandleA(NULL), 0);
-    LOG("mouse: %s\n", g_mouseHook ? "LL hook installed" : "LL hook FAILED");
     MSG msg;
     while (GetMessageA(&msg, NULL, 0, 0)) {
         if (msg.message == WM_HOTKEY && msg.wParam == 1) {
@@ -1185,38 +1657,6 @@ static DWORD WINAPI OverlayThread(LPVOID) {
     return 0;
 }
 
-// ---------------- visibility watcher ----------------
-// The store's Update-frame heartbeat is the ONLY trusted open signal: the
-// store screen's Update runs exactly while the store exists.  Pointer
-// checks (live / off slot) caused the old "button haunts other screens"
-// bug -- freed store memory keeps its vtable until the heap reuses it.
-static DWORD WINAPI WatchThread(LPVOID) {
-    LONG last = -1;
-    while (1) {
-        Sleep(50);
-        DWORD beat = g_updLastTick;
-        // PRIMARY: the game's own state -- WinFishApp::mStoreScreen (CN
-        // app+0x930 / EN app+0x810, both verified).  RemoveStoreScreen nulls
-        // it on EVERY exit path (close button, screen switch), so the button
-        // hides within one poll (50 ms) no matter how the store was left.
-        // Fallbacks: ctor/rm event flag + the Update heartbeat, for sessions
-        // where the app pointer was not captured yet.
-        DWORD ms = 0;
-        if (g_app) SRead32(g_app + g_offStore, &ms);
-        LONG want = ((ms && HeapPtr(ms)) ||
-                     (beat && GetTickCount() - beat < 100 &&
-                      g_updTramp && !g_app)) ? 1 : 0;
-        if (want != last) {
-            last = want;
-            InterlockedExchange(&g_storeOpen, want);
-            if (g_ov) ShowWindow(g_ov, want ? SW_SHOWNOACTIVATE : SW_HIDE);
-            LOG("button %s (heartbeat=%08X live=%08X mStore=%08X)\n",
-                want ? "shown" : "hidden", beat, (DWORD)g_storeLive, ms);
-        }
-    }
-    return 0;
-}
-
 // ---------------- boot ----------------
 static BOOL CALLBACK EnumCb(HWND h, LPARAM lp) {
     DWORD pid; GetWindowThreadProcessId(h, &pid);
@@ -1226,9 +1666,46 @@ static BOOL CALLBACK EnumCb(HWND h, LPARAM lp) {
     return TRUE;
 }
 
+static LONG CALLBACK SrVeh(PEXCEPTION_POINTERS ep) {
+    if (ep->ExceptionRecord->ExceptionCode != 0xC0000005) return EXCEPTION_CONTINUE_SEARCH;
+    CONTEXT* c = ep->ContextRecord;
+    LOG("VEH: AV eip=%08X fault=%08X eax=%08X ebx=%08X ecx=%08X edx=%08X esi=%08X edi=%08X esp=%08X ebp=%08X\n",
+        (DWORD)c->Eip, (DWORD)ep->ExceptionRecord->ExceptionInformation[1],
+        (DWORD)c->Eax, (DWORD)c->Ebx, (DWORD)c->Ecx, (DWORD)c->Edx,
+        (DWORD)c->Esi, (DWORD)c->Edi, (DWORD)c->Esp, (DWORD)c->Ebp);
+    DWORD ebp = (DWORD)c->Ebp;
+    for (int i = 0; i < 24; i++) {
+        if (!SrReadable((const void*)(uintptr_t)ebp, 8)) break;
+        DWORD next = *(DWORD*)(uintptr_t)ebp;
+        DWORD ret  = *(DWORD*)((uintptr_t)ebp + 4);
+        LOG("VEH:   #%02d ebp=%08X ret=%08X\n", i, ebp, ret);
+        if (next <= ebp || next > 0x7FFF0000 || next - ebp > 0x10000) break;
+        ebp = next;
+    }
+    {   // dump candidate return addresses off esp
+        DWORD* sp = (DWORD*)(uintptr_t)c->Esp; int n = 0;
+        if (SrReadable(sp, 0x100)) {
+            LOG("VEH: stack:");
+            for (int i = 0; i < 64 && n < 12; ++i) {
+                DWORD v = sp[i];
+                if (v >= g_imgBase && v < g_imgBase + g_imgSize) {
+                    LOG(" [%02X]=%08X", i * 4, v); ++n;
+                }
+            }
+            LOG("\n");
+            LOG("VEH: raw:");
+            for (int k = 0; k < 48; ++k) LOG(" %08X", sp[k]);
+            LOG("\n");
+        }
+    }
+
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static DWORD WINAPI MainThread(LPVOID) {
     OpenLog();
-    LOG("=== StoreRefresh mod boot (build " __DATE__ " " __TIME__ ") ===\n");
+    AddVectoredExceptionHandler(1, SrVeh);
+    LOG("=== StoreRefresh mod v2.0 boot (ButtonWidget, build " __DATE__ " " __TIME__ ") ===\n");
     DWORD base = (DWORD)GetModuleHandleA(NULL);
     IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
     if (IsBadReadPtr(dos, sizeof(*dos)) || dos->e_magic != IMAGE_DOS_SIGNATURE) {
@@ -1249,34 +1726,30 @@ static DWORD WINAPI MainThread(LPVOID) {
     if (!g_hwnd) { LOG("no game window, bye\n"); return 0; }
     LOG("game hwnd=%08X\n", (DWORD)g_hwnd);
 
-    // v1.15 boot order: hooks FIRST (they need no app pointer -- static VAs
-    // only), overlay/watch threads next, app acquisition LAST.  On EN the
-    // app can only arrive once the store opens (ctor/Update trampolines),
-    // so it must never gate the rest of the boot.
+    // boot order: version detect + hooks first (static VAs, no app needed),
+    // pump detours + hotkey next, app acquisition last (EN may only arrive
+    // once the store opens; it must never gate the rest of the boot).
     DetectVersion();
     InitTB();
     LoadShellIcon();
     InstallStoreHooks();
     InstallPumpDetours();
 
-    // game-thread hook: our click message is executed inside the game pump
     DWORD tid = GetWindowThreadProcessId(g_hwnd, NULL);
     g_gameTid = tid;
     g_msgHook = SetWindowsHookExA(WH_GETMESSAGE, GetMsgProc, GetModuleHandleA(NULL), tid);
     LOG("hook: WH_GETMESSAGE on thread %08X -> %08X\n", tid, (DWORD)g_msgHook);
-    // sent-message executor: immune to hijacked message pumps
     g_cwpHook = SetWindowsHookExA(WH_CALLWNDPROC, CWPProc, GetModuleHandleA(NULL), tid);
     LOG("hook: WH_CALLWNDPROC on thread %08X -> %08X\n", tid, (DWORD)g_cwpHook);
+    g_oldWndProc = (WNDPROC)SetWindowLongPtrA(g_hwnd, GWLP_WNDPROC, (LONG_PTR)SrWndProc);
+    LOG("subclass: game wndproc old=%08X new=%08X\n", (DWORD)(uintptr_t)g_oldWndProc, (DWORD)(uintptr_t)SrWndProc);
 
-    CreateThread(NULL, 0, OverlayThread, NULL, 0, NULL);
-    CreateThread(NULL, 0, WatchThread, NULL, 0, NULL);
+    CreateThread(NULL, 0, HotkeyThread, NULL, 0, NULL);
 
-    // app acquisition (non-blocking for the overlay: it runs after the
-    // threads above are created; DoRefresh guards g_app itself)
     if (g_en) {
         FindAppEN();
     } else if (!FindAppCN()) {
-        LOG("app: CN slot never validated (heartbeat still works, refresh needs app)\n");
+        LOG("app: CN slot never validated (refresh needs app)\n");
     }
     return 0;
 }
